@@ -1,4 +1,4 @@
-﻿import Phaser from 'phaser'
+import Phaser from 'phaser'
 import { playSceneBgm } from '@/game/systems/sceneBgm'
 import { assetPath } from '@/game/assets/assetPath'
 import { fadeToScene } from '@/game/systems/sceneTransition'
@@ -24,6 +24,7 @@ import {
 } from '@/game/systems/musicRecorder'
 import {
   analyzeTaegeuk1Motion,
+  calibrateTaekwondoPose,
   createTaekwondoSession,
   createTaekwondoSessionMotion,
   DEFAULT_TAEKWONDO_BELT_COLOR,
@@ -38,11 +39,14 @@ import {
   type Poomsae,
   type TaegeukAnalyzeResponse,
   type TaekwondoBeltColor,
+  type TaekwondoCalibrationResponse,
   type TaekwondoMotion,
+  type TaekwondoPoseFrameRequest,
   type TaekwondoProgressResponse,
 } from '@wish/api-client'
-import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision'
+import { FilesetResolver, PoseLandmarker, type NormalizedLandmark } from '@mediapipe/tasks-vision'
 import { mediaPipe33ToAihub29 } from '@/game/motion/aihubPoseMapping'
+import { POSE_LANDMARK_NAMES } from '@/game/motion/poseTracker'
 import { toAiMovementName } from '@/game/motion/taekwondoMovementName'
 
 type TaekwondoPoomsaePracticeData = {
@@ -98,6 +102,12 @@ const MOTION_COUNTDOWN_READY_FEEDBACK = '곧 시작해요!'
 const READY_TUTORIAL_DURATION_SEC = 3
 const READY_TUTORIAL_MOTION_LABEL = '카메라 준비'
 const READY_TUTORIAL_FEEDBACK = '전신이 보이게 서주세요'
+const CALIBRATION_TARGET_STABLE_FRAMES = 5
+const CALIBRATION_REQUEST_INTERVAL_MS = 150
+const CALIBRATION_COLLECTING_FEEDBACK = '카메라를 확인하고 있어요'
+const CALIBRATION_READY_FEEDBACK = '준비 완료!'
+const CALIBRATION_LOW_TRACKING_FEEDBACK = '전신이 보이도록 카메라 위치를 조정해주세요'
+const CALIBRATION_LOST_TRACKING_FEEDBACK = '카메라 화면 안으로 다시 들어와 주세요'
 const MOTION_CAPTURING_FEEDBACK = '동작 확인 중...'
 const GUIDE_VIDEO_OBJECT_POSITION = '50% 90%'
 const SIDE_GUIDE_VIDEO_OBJECT_POSITION = '50% 90%'
@@ -183,6 +193,11 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
   private isPoseLandmarkerLoading = false
   private capturedSequence: number[][][] = []
   private isCapturing = false
+  private isCalibrating = false
+  private isCalibrationComplete = false
+  private calibrationStableFrameCount = 0
+  private calibrationInFlight = false
+  private lastCalibrationStartedAtMs = 0
   private captureTimer: Phaser.Time.TimerEvent | null = null
   private sessionId = ''
   private bestAiAnalysis: TaegeukAnalyzeResponse | null = null
@@ -240,6 +255,11 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
     this.isSceneShuttingDown = false
     this.capturedSequence = []
     this.isCapturing = false
+    this.isCalibrating = false
+    this.isCalibrationComplete = false
+    this.calibrationStableFrameCount = 0
+    this.calibrationInFlight = false
+    this.lastCalibrationStartedAtMs = 0
     this.captureTimer = null
     this.bestAiAnalysis = null
     this.countdownTimer = null
@@ -484,13 +504,13 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
 
   update() {
     this.drawCameraFrame()
-    this.detectPoseIfCapturing()
+    this.detectPoseIfNeeded()
     this.maybeRunRealtimeAnalysis()
   }
 
-  private detectPoseIfCapturing() {
+  private detectPoseIfNeeded() {
     if (
-      !this.isCapturing ||
+      (!this.isCapturing && !this.isCalibrating) ||
       this.isAiJudgementPaused ||
       !this.poseLandmarker ||
       !this.videoElement
@@ -509,10 +529,115 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
       const detection = this.poseLandmarker.detectForVideo(this.videoElement, timestampMs)
       const landmarks = detection.landmarks?.[0]
       if (landmarks && landmarks.length > 0) {
-        this.capturedSequence.push(mediaPipe33ToAihub29(landmarks))
+        if (this.isCalibrating) {
+          this.maybeRunCalibration(landmarks, timestampMs)
+        }
+        if (this.isCapturing) {
+          this.capturedSequence.push(mediaPipe33ToAihub29(landmarks))
+        }
       }
     } catch (error) {
       console.warn('[TaekwondoPoomsaePracticeScene] Pose detection failed.', error)
+    }
+  }
+
+  private startCalibration() {
+    if (this.isSceneShuttingDown || this.isCalibrationComplete || this.isCalibrating) {
+      return
+    }
+
+    this.stopCaptureLoop()
+    this.capturedSequence = []
+    this.bestAiAnalysis = null
+    this.isCalibrating = true
+    this.calibrationStableFrameCount = 0
+    this.calibrationInFlight = false
+    this.lastCalibrationStartedAtMs = 0
+    this.lastPoseDetectTimeMs = -1
+    this.setCurrentMotionName(READY_TUTORIAL_MOTION_LABEL)
+    this.showFeedback('카메라를 준비하는 중이에요')
+  }
+
+  private maybeRunCalibration(landmarks: NormalizedLandmark[], timestampMs: number) {
+    if (
+      this.calibrationInFlight ||
+      timestampMs - this.lastCalibrationStartedAtMs < CALIBRATION_REQUEST_INTERVAL_MS
+    ) {
+      return
+    }
+
+    this.calibrationInFlight = true
+    this.lastCalibrationStartedAtMs = timestampMs
+    void this.runCalibration(landmarks, timestampMs)
+  }
+
+  private async runCalibration(landmarks: NormalizedLandmark[], timestampMs: number) {
+    try {
+      const response = await calibrateTaekwondoPose({
+        frame: this.toTaekwondoPoseFrame(landmarks, timestampMs),
+        stable_frame_count: this.calibrationStableFrameCount,
+        target_stable_frames: CALIBRATION_TARGET_STABLE_FRAMES,
+      })
+
+      if (this.isSceneShuttingDown || !this.isCalibrating) {
+        return
+      }
+
+      this.calibrationStableFrameCount = response.stable_frame_count
+      this.updateCalibrationFeedback(response)
+
+      if (response.is_calibrated) {
+        this.isCalibrating = false
+        this.isCalibrationComplete = true
+        this.showFeedback(CALIBRATION_READY_FEEDBACK)
+        this.time.delayedCall(500, () => {
+          if (!this.isSceneShuttingDown && !this.hasSubmittedSession) {
+            this.advanceToNextMotion()
+          }
+        })
+      }
+    } catch (error) {
+      console.warn('[TaekwondoPoomsaePracticeScene] Calibration failed.', error)
+      if (!this.isSceneShuttingDown && this.isCalibrating) {
+        this.showFeedback('카메라를 확인할 수 없어요. 잠시 후 다시 시도해주세요')
+      }
+    } finally {
+      this.calibrationInFlight = false
+    }
+  }
+
+  private toTaekwondoPoseFrame(
+    landmarks: NormalizedLandmark[],
+    timestampMs: number,
+  ): TaekwondoPoseFrameRequest {
+    return {
+      timestamp_ms: Math.round(timestampMs),
+      // MediaPipe receives the raw video; only the displayed camera texture is mirrored.
+      mirrored: false,
+      landmarks: landmarks.slice(0, POSE_LANDMARK_NAMES.length).map((landmark, index) => ({
+        name: POSE_LANDMARK_NAMES[index],
+        x: landmark.x,
+        y: landmark.y,
+        z: landmark.z,
+        visibility: landmark.visibility,
+      })),
+    }
+  }
+
+  private updateCalibrationFeedback(response: TaekwondoCalibrationResponse) {
+    if (response.calibration_status === 'reposition_required') {
+      this.showFeedback(
+        response.tracking === 'tracking_lost'
+          ? CALIBRATION_LOST_TRACKING_FEEDBACK
+          : CALIBRATION_LOW_TRACKING_FEEDBACK,
+      )
+      return
+    }
+
+    if (!response.is_calibrated) {
+      this.showFeedback(
+        `${CALIBRATION_COLLECTING_FEEDBACK} (${response.stable_frame_count}/${response.target_stable_frames})`,
+      )
     }
   }
 
@@ -663,8 +788,7 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
     this.setSideGuideMagnifierVisible(false)
 
     if (this.isReadyTutorialMotion(this.motions[this.currentMotionIndex])) {
-      // 카메라 준비 단계 카운트다운/안내 제거 — 바로 다음 실제 동작으로 진입.
-      this.advanceToNextMotion()
+      this.startCalibration()
       return
     }
 
@@ -2250,6 +2374,11 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
     this.isAiJudgementPaused = false
     this.shouldRestartCaptureAfterGuideOverlay = false
     this.isCapturing = false
+    this.isCalibrating = false
+    this.calibrationInFlight = false
+    this.isCalibrationComplete = false
+    this.calibrationStableFrameCount = 0
+    this.lastCalibrationStartedAtMs = 0
     this.analysisInFlight = false
     this.hasTriggeredSuccess = false
     this.lastAnalysisStartedAtMs = 0

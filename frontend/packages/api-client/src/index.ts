@@ -143,8 +143,16 @@ export {
 } from './taekwondo-sessions'
 export { getTaekwondoProgress } from './taekwondo-progress'
 export type { TaekwondoProgressResponse } from './taekwondo-progress'
-export { aiApiClient, analyzeTaegeuk1Motion } from './taekwondo-ai'
-export type { TaegeukAnalyzeRequest, TaegeukAnalyzeResponse } from './taekwondo-ai'
+export { aiApiClient, analyzeTaegeuk1Motion, calibrateTaekwondoPose } from './taekwondo-ai'
+export type {
+  TaegeukAnalyzeRequest,
+  TaegeukAnalyzeResponse,
+  TaekwondoCalibrationRequest,
+  TaekwondoCalibrationResponse,
+  TaekwondoPoseFrameRequest,
+  TaekwondoPoseLandmarkRequest,
+  TaekwondoTrackingQuality,
+} from './taekwondo-ai'
 export { changeUserRole, listUsers } from './users'
 export type {
   LoginRequest,

@@ -31,11 +31,67 @@ export type TaegeukAnalyzeResponse = {
   feedback_summary: string
 }
 
+export type TaekwondoPoseLandmarkRequest = {
+  name: string
+  x: number
+  y: number
+  z?: number
+  visibility?: number
+}
+
+export type TaekwondoPoseFrameRequest = {
+  timestamp_ms: number
+  landmarks: TaekwondoPoseLandmarkRequest[]
+  mirrored: boolean
+}
+
+export type TaekwondoCalibrationRequest = {
+  frame: TaekwondoPoseFrameRequest
+  stable_frame_count: number
+  target_stable_frames: number
+}
+
+export type TaekwondoTrackingQuality = {
+  quality_score: number
+  missing_landmarks: string[]
+  landmark_completeness: number
+  mean_confidence: number
+}
+
+export type TaekwondoCalibrationResponse = {
+  tracking: 'tracking_ok' | 'tracking_low' | 'tracking_lost'
+  tracking_quality: TaekwondoTrackingQuality
+  stable_frame_count: number
+  target_stable_frames: number
+  frames_remaining: number
+  calibration_status: 'collecting' | 'calibrated' | 'reposition_required'
+  is_calibrated: boolean
+  failure_reason: string | null
+  reference_hip_center: { x: number; y: number } | null
+  reference_scale: number | null
+}
+
 export async function analyzeTaegeuk1Motion(
   payload: TaegeukAnalyzeRequest,
 ): Promise<TaegeukAnalyzeResponse> {
   const response = await aiApiClient.post<TaegeukAnalyzeResponse>(
     '/taekwondo/taegeuk1/analyze',
+    payload,
+    {
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      },
+    },
+  )
+  return response.data
+}
+
+export async function calibrateTaekwondoPose(
+  payload: TaekwondoCalibrationRequest,
+): Promise<TaekwondoCalibrationResponse> {
+  const response = await aiApiClient.post<TaekwondoCalibrationResponse>(
+    '/taekwondo/calibrate',
     payload,
     {
       headers: {
