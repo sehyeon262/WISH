@@ -48,6 +48,7 @@ import { FilesetResolver, PoseLandmarker, type NormalizedLandmark } from '@media
 import { mediaPipe33ToAihub29 } from '@/game/motion/aihubPoseMapping'
 import { POSE_LANDMARK_NAMES } from '@/game/motion/poseTracker'
 import { toAiMovementName } from '@/game/motion/taekwondoMovementName'
+import { speakFeedback, stopFeedbackSpeech } from '@/shared/lib/feedbackTts'
 
 type TaekwondoPoomsaePracticeData = {
   poomsaeId?: string
@@ -109,6 +110,8 @@ const CALIBRATION_READY_FEEDBACK = '준비 완료!'
 const CALIBRATION_LOW_TRACKING_FEEDBACK = '전신이 보이도록 카메라 위치를 조정해주세요'
 const CALIBRATION_LOST_TRACKING_FEEDBACK = '카메라 화면 안으로 다시 들어와 주세요'
 const MOTION_CAPTURING_FEEDBACK = '동작 확인 중...'
+const CALIBRATION_TTS_COOLDOWN_MS = 3000
+const CALIBRATION_TTS_RATE = 0.92
 const GUIDE_VIDEO_OBJECT_POSITION = '50% 90%'
 const SIDE_GUIDE_VIDEO_OBJECT_POSITION = '50% 90%'
 const SIDE_GUIDE_VIDEO_SCALE = 1.25
@@ -198,6 +201,7 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
   private calibrationStableFrameCount = 0
   private calibrationInFlight = false
   private lastCalibrationStartedAtMs = 0
+  private lastCalibrationTtsPlayedAtMs = 0
   private captureTimer: Phaser.Time.TimerEvent | null = null
   private sessionId = ''
   private bestAiAnalysis: TaegeukAnalyzeResponse | null = null
@@ -528,13 +532,15 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
     try {
       const detection = this.poseLandmarker.detectForVideo(this.videoElement, timestampMs)
       const landmarks = detection.landmarks?.[0]
-      if (landmarks && landmarks.length > 0) {
-        if (this.isCalibrating) {
+      if (this.isCalibrating) {
+        if (landmarks && landmarks.length > 0) {
           this.maybeRunCalibration(landmarks, timestampMs)
+        } else {
+          this.handleCalibrationTrackingLost()
         }
-        if (this.isCapturing) {
-          this.capturedSequence.push(mediaPipe33ToAihub29(landmarks))
-        }
+      }
+      if (this.isCapturing && landmarks && landmarks.length > 0) {
+        this.capturedSequence.push(mediaPipe33ToAihub29(landmarks))
       }
     } catch (error) {
       console.warn('[TaekwondoPoomsaePracticeScene] Pose detection failed.', error)
@@ -553,9 +559,11 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
     this.calibrationStableFrameCount = 0
     this.calibrationInFlight = false
     this.lastCalibrationStartedAtMs = 0
+    this.resetCalibrationTts()
     this.lastPoseDetectTimeMs = -1
     this.setCurrentMotionName(READY_TUTORIAL_MOTION_LABEL)
     this.showFeedback('카메라를 준비하는 중이에요')
+    this.speakCalibrationFeedback('카메라 앞에 전신이 보이도록 서주세요.')
   }
 
   private maybeRunCalibration(landmarks: NormalizedLandmark[], timestampMs: number) {
@@ -590,6 +598,7 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
         this.isCalibrating = false
         this.isCalibrationComplete = true
         this.showFeedback(CALIBRATION_READY_FEEDBACK)
+        this.speakCalibrationFeedback('준비가 되었어요. 첫 번째 동작을 시작할게요.', true)
         this.time.delayedCall(500, () => {
           if (!this.isSceneShuttingDown && !this.hasSubmittedSession) {
             this.advanceToNextMotion()
@@ -600,6 +609,7 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
       console.warn('[TaekwondoPoomsaePracticeScene] Calibration failed.', error)
       if (!this.isSceneShuttingDown && this.isCalibrating) {
         this.showFeedback('카메라를 확인할 수 없어요. 잠시 후 다시 시도해주세요')
+        this.speakCalibrationFeedback('카메라를 확인할 수 없어요. 잠시 후 다시 시도해주세요.')
       }
     } finally {
       this.calibrationInFlight = false
@@ -626,11 +636,12 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
 
   private updateCalibrationFeedback(response: TaekwondoCalibrationResponse) {
     if (response.calibration_status === 'reposition_required') {
-      this.showFeedback(
+      const feedback =
         response.tracking === 'tracking_lost'
           ? CALIBRATION_LOST_TRACKING_FEEDBACK
-          : CALIBRATION_LOW_TRACKING_FEEDBACK,
-      )
+          : CALIBRATION_LOW_TRACKING_FEEDBACK
+      this.showFeedback(feedback)
+      this.speakCalibrationFeedback(feedback)
       return
     }
 
@@ -639,6 +650,27 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
         `${CALIBRATION_COLLECTING_FEEDBACK} (${response.stable_frame_count}/${response.target_stable_frames})`,
       )
     }
+  }
+
+  private handleCalibrationTrackingLost() {
+    this.calibrationStableFrameCount = 0
+    this.showFeedback(CALIBRATION_LOST_TRACKING_FEEDBACK)
+    this.speakCalibrationFeedback(CALIBRATION_LOST_TRACKING_FEEDBACK)
+  }
+
+  private speakCalibrationFeedback(message: string, force = false) {
+    const now = Date.now()
+    if (!force && now - this.lastCalibrationTtsPlayedAtMs < CALIBRATION_TTS_COOLDOWN_MS) {
+      return
+    }
+
+    this.lastCalibrationTtsPlayedAtMs = now
+    speakFeedback(message, { rate: CALIBRATION_TTS_RATE })
+  }
+
+  private resetCalibrationTts() {
+    stopFeedbackSpeech()
+    this.lastCalibrationTtsPlayedAtMs = 0
   }
 
   private createCameraTexture() {
@@ -2354,6 +2386,7 @@ export class TaekwondoPoomsaePracticeScene extends Phaser.Scene {
 
   private cleanup() {
     this.isSceneShuttingDown = true
+    this.resetCalibrationTts()
     this.input.keyboard?.off('keydown-ESC', this.handleEscDown)
     this.feedbackText = undefined
     this.currentMotionText = undefined
