@@ -209,7 +209,7 @@ WISH는 장기 입원 중인 소아암 환아들이 병실 안에서도 신체 �
   </tr>
   <tr>
     <td align="center" width="33%">
-      <img src="exec/demo-scenario-assets/09-game-gallery.jpg" alt="사진 갤러리" width="100%" />
+      <img src="exec/demo-scenario-assets/09-game-gallery.png" alt="사진 갤러리" width="100%" />
       <br />
       <sub><b>위시네컷</b></sub>
     </td>
@@ -226,12 +226,12 @@ WISH는 장기 입원 중인 소아암 환아들이 병실 안에서도 신체 �
   </tr>
   <tr>
     <td align="center" width="33%">
-      <img src="exec/demo-scenario-assets/28-game-gym-feedback.jpg" alt="체조 실시간 피드백" width="100%" />
+      <img src="exec/demo-scenario-assets/28-game-gym-feedback.png" alt="체조 실시간 피드백" width="100%" />
       <br />
       <sub><b>체조 콘텐츠</b></sub>
     </td>
     <td align="center" width="33%">
-      <img src="exec/demo-scenario-assets/17-game-taekwondo-check.jpg" alt="태권도 동작 확인" width="100%" />
+      <img src="exec/demo-scenario-assets/17-game-taekwondo-check.png" alt="태권도 동작 확인" width="100%" />
       <br />
       <sub><b>태권도 콘텐츠</b></sub>
     </td>
