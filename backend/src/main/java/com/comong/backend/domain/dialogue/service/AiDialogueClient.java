@@ -5,7 +5,6 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -13,7 +12,6 @@ import java.util.Optional;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.stereotype.Component;
 
 import com.comong.backend.domain.dialogue.catalog.model.ChoiceTone;
@@ -41,36 +39,36 @@ public class AiDialogueClient {
         this.httpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
     }
 
-    @Async("aiDialogueTaskExecutor")
-    public void embedSessionAsync(
-            long patientProfileId, long sessionId, NpcName npcName, List<DialogueTurn> turns) {
-        embedSession(patientProfileId, sessionId, npcName, turns);
+    public record EmbeddingJob(long sessionId, Map<String, Object> payload, int turnCount) {
+        static EmbeddingJob from(
+                long patientProfileId, long sessionId, NpcName npcName, List<DialogueTurn> turns) {
+            return new EmbeddingJob(
+                    sessionId,
+                    buildPayload(patientProfileId, sessionId, npcName, turns),
+                    turns.size());
+        }
     }
 
-    public boolean embedSession(
-            long patientProfileId, long sessionId, NpcName npcName, List<DialogueTurn> turns) {
-        if (!properties.isEnabled()) {
-            log.debug("AI dialogue disabled (no base-url) - skip embed for session={}", sessionId);
-            return false;
-        }
-        if (turns == null || turns.isEmpty()) {
-            log.debug("Empty turns - skip embed for session={}", sessionId);
-            return false;
-        }
+    private static boolean matchesInteger(Object value, long expected) {
+        return (value instanceof Integer || value instanceof Long)
+                && ((Number) value).longValue() == expected;
+    }
 
-        Map<String, Object> body = buildPayload(patientProfileId, sessionId, npcName, turns);
+    public boolean embed(EmbeddingJob job) {
+        if (!properties.isEnabled() || job.turnCount() == 0) return false;
+        long sessionId = job.sessionId();
+        Map<String, Object> body = job.payload();
 
         try {
             Map<String, Object> response = postJson("/dialogue/embed-session", body, sessionId);
             Object success = response.get("success");
-            if (Boolean.TRUE.equals(success)) {
-                log.info("AI embed-session ok session={} turns={}", sessionId, turns.size());
+            if (Boolean.TRUE.equals(success)
+                    && matchesInteger(response.get("session_id"), sessionId)
+                    && matchesInteger(response.get("embedded_turns"), job.turnCount())) {
+                log.info("AI embed-session ok session={} turns={}", sessionId, job.turnCount());
                 return true;
             }
-            log.warn(
-                    "AI embed-session returned non-success session={} body={}",
-                    sessionId,
-                    response);
+            log.warn("AI embed-session rejected response session={}", sessionId);
             return false;
         } catch (RuntimeException e) {
             log.warn(
@@ -98,10 +96,7 @@ public class AiDialogueClient {
             Map<String, Object> response = postJson("/dialogue/emotion-summary", body, sessionId);
             Object success = response.get("success");
             if (Boolean.FALSE.equals(success)) {
-                log.warn(
-                        "AI emotion-summary returned failure session={} body={}",
-                        sessionId,
-                        response);
+                log.warn("AI emotion-summary returned failure session={}", sessionId);
                 return Optional.empty();
             }
             return parseEmotionSummary(sessionId, response);
@@ -137,12 +132,7 @@ public class AiDialogueClient {
         }
 
         URI uri = URI.create(properties.baseUrl().replaceAll("/+$", "") + path);
-        log.info(
-                "[DialogueAI] POST {} session={} bytes={} preview={}",
-                uri,
-                sessionId,
-                jsonBytes.length,
-                new String(jsonBytes, 0, Math.min(jsonBytes.length, 120), StandardCharsets.UTF_8));
+        log.info("[DialogueAI] POST {} session={} bytes={}", uri, sessionId, jsonBytes.length);
 
         HttpRequest request =
                 HttpRequest.newBuilder()
@@ -174,17 +164,12 @@ public class AiDialogueClient {
             return Map.of("success", false);
         }
         if (status / 100 != 2) {
-            String preview = new String(responseBytes, StandardCharsets.UTF_8);
-            if (preview.length() > 300) {
-                preview = preview.substring(0, 300);
-            }
             log.warn(
-                    "AI dialogue HTTP {} [{}] session={} uri={} body={}",
+                    "AI dialogue HTTP {} [{}] session={} uri={}",
                     status,
                     CODE_VERSION,
                     sessionId,
-                    uri,
-                    preview);
+                    uri);
             return Map.of("success", false);
         }
 
@@ -214,7 +199,7 @@ public class AiDialogueClient {
         ChoiceTone tone = parseEnum(ChoiceTone.class, response.get("tone"));
         Short intensity = parseIntensity(response.get("intensity"));
         if (valence == null || tone == null || intensity == null) {
-            log.warn("AI emotion-summary invalid schema session={} body={}", sessionId, response);
+            log.warn("AI emotion-summary invalid schema session={}", sessionId);
             return Optional.empty();
         }
         return Optional.of(

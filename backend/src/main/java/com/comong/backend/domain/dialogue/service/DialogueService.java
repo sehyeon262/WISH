@@ -76,7 +76,6 @@ public class DialogueService {
     private final LighthouseIntentCatalog lighthouseIntentCatalog;
     private final CatalogSceneProvider catalogSceneProvider;
     private final DialogueCatalogService dialogueCatalogService;
-    private final AiDialogueClient aiDialogueClient;
     private final DialogueEmotionAnalysisService dialogueEmotionAnalysisService;
 
     @Transactional
@@ -278,42 +277,46 @@ public class DialogueService {
     @Transactional
     public FinishSessionResponse finishSession(
             Long currentUserId, Long sessionId, FinishSessionRequest request) {
+
         DialogueSession session = findOwnedSessionOrThrow(currentUserId, sessionId);
         requireInProgress(session);
         session.finish(request.finishReason());
+
         List<String> closingLines =
                 session.getNpcName().isLlmDriven()
                         ? fallbackSceneProvider.closingLines(
                                 session.getNpcName(), request.finishReason())
-                        : null; // 마을 주민은 catalog ending scene 에서 이미 closingLines 전달
+                        : null;
 
-        // 세션 종료 후 RAG 임베딩 트리거 — fire-and-forget (S14P31E103-788).
-        // 1) lazy 연관(patientProfile) 을 트랜잭션 안에서 미리 unpack — 비동기 스레드에서 LazyInitializationException
-        // 회피.
-        // 2) turns 도 트랜잭션 안에서 fetch.
-        // 3) afterCommit 시점에 호출 — 롤백 시 임베딩이 외부에 새지 않도록 정합성 보장.
-        long patientProfileId = session.getPatientProfile().getId();
         long sessionIdValue = session.getId();
-        NpcName npcName = session.getNpcName();
+
         List<DialogueTurn> turns =
                 turnRepository.findAllBySessionIdOrderByStepIndexAsc(sessionIdValue);
-        TransactionSynchronizationManager.registerSynchronization(
-                new TransactionSynchronization() {
-                    @Override
-                    public void afterCommit() {
-                        if (npcName.isLlmDriven()) {
-                            dialogueEmotionAnalysisService.analyzePublishThenEmbedAsync(
+
+        // 대화 종료와 임베딩 작업 등록을 동일한 트랜잭션에서 처리
+        if (!turns.isEmpty()) {
+            session.queueEmbedding();
+        }
+
+        NpcName npcName = session.getNpcName();
+
+        // 감정 분석은 DB 커밋 이후 비동기로 실행
+        if (npcName.isLlmDriven()) {
+            long patientProfileId = session.getPatientProfile().getId();
+
+            TransactionSynchronizationManager.registerSynchronization(
+                    new TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            dialogueEmotionAnalysisService.analyzeAndPublishAsync(
                                     currentUserId,
                                     patientProfileId,
                                     sessionIdValue,
                                     npcName,
                                     turns);
-                        } else {
-                            aiDialogueClient.embedSessionAsync(
-                                    patientProfileId, sessionIdValue, npcName, turns);
                         }
-                    }
-                });
+                    });
+        }
 
         return FinishSessionResponse.of(session, closingLines);
     }
