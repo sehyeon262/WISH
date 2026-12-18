@@ -14,6 +14,17 @@ import com.comong.backend.domain.dialogue.entity.NpcName;
 public interface DialogueSessionRepository
         extends JpaRepository<DialogueSession, Long>, JpaSpecificationExecutor<DialogueSession> {
 
+    @Query(
+            value =
+                    """
+            SELECT id FROM dialogue_sessions
+            WHERE embedding_status = 'PENDING' AND embedding_next_retry_at <= :now
+            ORDER BY embedding_next_retry_at, id LIMIT :batchSize
+            """,
+            nativeQuery = true)
+    List<Long> findDueEmbeddingIds(
+            @Param("now") LocalDateTime now, @Param("batchSize") int batchSize);
+
     /**
      * 한 환자가 특정 NPC 와 진행했던 최근 세션들의 scriptId 를 시간 역순으로 조회.
      *

@@ -17,6 +17,7 @@ import jakarta.persistence.ManyToOne;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.Table;
 
+import org.hibernate.annotations.DynamicUpdate;
 import org.hibernate.annotations.JdbcTypeCode;
 import org.hibernate.type.SqlTypes;
 
@@ -36,6 +37,7 @@ import lombok.NoArgsConstructor;
  * 를 DB 레벨에서 보장한다.
  */
 @Entity
+@DynamicUpdate
 @Getter
 @Table(name = "dialogue_sessions")
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
@@ -107,6 +109,16 @@ public class DialogueSession {
     @Column(name = "emotion_analyzed_at")
     private LocalDateTime emotionAnalyzedAt;
 
+    @Enumerated(EnumType.STRING)
+    @Column(name = "embedding_status", length = 16)
+    private EmbeddingStatus embeddingStatus;
+
+    @Column(name = "embedding_retry_count", nullable = false)
+    private int embeddingRetryCount;
+
+    @Column(name = "embedding_next_retry_at")
+    private LocalDateTime embeddingNextRetryAt;
+
     @Builder
     private DialogueSession(
             PatientProfile patientProfile, NpcName npcName, Integer maxSteps, String scriptId) {
@@ -138,6 +150,32 @@ public class DialogueSession {
         this.status = DialogueStatus.FINISHED;
         this.finishReason = reason;
         this.endedAt = LocalDateTime.now();
+    }
+
+    public void queueEmbedding() {
+        if (status != DialogueStatus.FINISHED || embeddingStatus != null) {
+            throw new IllegalStateException("Only newly finished sessions can be queued");
+        }
+
+        embeddingStatus = EmbeddingStatus.PENDING;
+        embeddingNextRetryAt = endedAt;
+    }
+
+    public void recordEmbeddingResult(boolean success, LocalDateTime now, List<Long> delays) {
+
+        if (embeddingStatus != EmbeddingStatus.PENDING) {
+            return;
+        }
+
+        if (!success && embeddingRetryCount < delays.size()) {
+            embeddingNextRetryAt = now.plusSeconds(delays.get(embeddingRetryCount));
+            embeddingRetryCount++;
+            return;
+        }
+
+        embeddingStatus = success ? EmbeddingStatus.COMPLETED : EmbeddingStatus.FAILED;
+
+        embeddingNextRetryAt = null;
     }
 
     /**
