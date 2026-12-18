@@ -6,20 +6,41 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+import java.net.InetSocketAddress;
+import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import jakarta.persistence.EntityManagerFactory;
+
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.support.TransactionTemplate;
 
+import com.comong.backend.domain.dialogue.catalog.model.ChoiceTone;
+import com.comong.backend.domain.dialogue.catalog.model.ChoiceValence;
+import com.comong.backend.domain.dialogue.config.AiDialogueProperties;
+import com.comong.backend.domain.dialogue.entity.DialogueSession;
+import com.comong.backend.domain.dialogue.entity.DialogueStatus;
+import com.comong.backend.domain.dialogue.entity.EmbeddingStatus;
 import com.comong.backend.domain.dialogue.repository.DialogueSessionRepository;
 import com.comong.backend.domain.dialogue.repository.DialogueTurnRepository;
+import com.comong.backend.domain.dialogue.scheduler.DialogueEmbeddingScheduler;
+import com.comong.backend.domain.dialogue.service.AiDialogueClient;
+import com.comong.backend.domain.dialogue.service.DialogueEmbeddingService;
 import com.comong.backend.domain.patient.repository.PatientProfileRepository;
 import com.comong.backend.domain.user.repository.UserRepository;
 import com.comong.backend.support.IntegrationTestSupport;
+import com.sun.net.httpserver.HttpServer;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
@@ -39,6 +60,9 @@ import tools.jackson.databind.ObjectMapper;
 class DialogueControllerIntegrationTest extends IntegrationTestSupport {
 
     @Autowired private MockMvc mockMvc;
+    @Autowired private EntityManagerFactory emf;
+    @Autowired private TransactionTemplate transactionTemplate;
+    @Autowired private DialogueEmbeddingService embeddingJobs;
     @Autowired private ObjectMapper objectMapper;
     @Autowired private DialogueTurnRepository dialogueTurnRepository;
     @Autowired private DialogueSessionRepository dialogueSessionRepository;
@@ -448,6 +472,156 @@ class DialogueControllerIntegrationTest extends IntegrationTestSupport {
     }
 
     // ===== 등대지기 종료 =====
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void independentUpdatesSurviveBothCommitOrders(boolean emotionFirst) throws Exception {
+        TestUser user = setupUserWithProfile("race@example.com", "race");
+        long id = startSession(user, "SEORIN");
+        submitTurn(user, id, "오늘 좀 무서운 거 있어?", "mky_inj_fear", "주사가 무서워요", 0);
+        finishSession(user, id, "COMPLETED");
+
+        // 양쪽 모두 변경 전 행을 읽도록 한 뒤 커밋 순서만 뒤집는다.
+        try (var emotion = emf.createEntityManager();
+                var embedding = emf.createEntityManager()) {
+            var first = emotion.getTransaction();
+            var second = embedding.getTransaction();
+            first.begin();
+            second.begin();
+            try {
+                var a = emotion.find(DialogueSession.class, id);
+                var b = embedding.find(DialogueSession.class, id);
+                a.applyEmotionSummary(
+                        ChoiceValence.POSITIVE,
+                        ChoiceTone.CALM,
+                        (short) 1,
+                        List.of(),
+                        List.of(),
+                        "ok",
+                        LocalDateTime.now());
+                b.recordEmbeddingResult(true, LocalDateTime.now(), List.of(10L));
+                (emotionFirst ? first : second).commit();
+                (emotionFirst ? second : first).commit();
+            } finally {
+                if (first.isActive()) first.rollback();
+                if (second.isActive()) second.rollback();
+            }
+        }
+        var saved = dialogueSessionRepository.findById(id).orElseThrow();
+        assertThat(saved.getEmotionValence()).isEqualTo(ChoiceValence.POSITIVE);
+        assertThat(saved.getEmbeddingStatus()).isEqualTo(EmbeddingStatus.COMPLETED);
+        assertThat(saved.getEmbeddingNextRetryAt()).isNull();
+    }
+
+    @Test
+    void schedulerDeliversCommittedVillageSessionOnlyOnce() throws Exception {
+        TestUser user = setupUserWithProfile("poller@example.com", "poller");
+        long id = startSession(user, "SEORIN");
+        submitTurn(user, id, "오늘 좀 무서운 거 있어?", "mky_inj_fear", "주사가 무서워요", 0);
+        finishSession(user, id, "COMPLETED");
+        var calls = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(
+                "/api/v1/dialogue/embed-session",
+                exchange -> {
+                    try (exchange) {
+                        calls.incrementAndGet();
+                        var request = objectMapper.readTree(exchange.getRequestBody());
+                        byte[] body =
+                                objectMapper.writeValueAsBytes(
+                                        Map.of(
+                                                "success",
+                                                true,
+                                                "session_id",
+                                                request.get("session_id").asLong(),
+                                                "embedded_turns",
+                                                request.get("turns").size()));
+                        exchange.sendResponseHeaders(200, body.length);
+                        exchange.getResponseBody().write(body);
+                    }
+                });
+        server.start();
+        try {
+            var properties =
+                    new AiDialogueProperties(
+                            "http://127.0.0.1:" + server.getAddress().getPort() + "/api/v1", 5);
+            var scheduler =
+                    new DialogueEmbeddingScheduler(
+                            properties,
+                            embeddingJobs,
+                            new AiDialogueClient(properties, objectMapper),
+                            20);
+            scheduler.processPending();
+            scheduler.processPending();
+            assertThat(calls.get()).isOne();
+            assertThat(dialogueSessionRepository.findById(id).orElseThrow().getEmbeddingStatus())
+                    .isEqualTo(EmbeddingStatus.COMPLETED);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void rolledBackFinishLeavesNoEmbeddingJob() throws Exception {
+        TestUser user = setupUserWithProfile("rollback@example.com", "rollback");
+        long id = startSession(user, "YEONGCHEOL");
+        submitTurn(user, id, "오늘 기분은 어떠니?", "mood_okay", "괜찮아요", 0);
+        transactionTemplate.executeWithoutResult(
+                tx -> {
+                    try {
+                        finishSession(user, id, "COMPLETED");
+                    } catch (Exception ex) {
+                        throw new AssertionError(ex);
+                    }
+                    dialogueSessionRepository.flush();
+                    assertThat(
+                                    dialogueSessionRepository
+                                            .findById(id)
+                                            .orElseThrow()
+                                            .getEmbeddingStatus())
+                            .isEqualTo(EmbeddingStatus.PENDING);
+                    tx.setRollbackOnly();
+                });
+        assertThat(dialogueSessionRepository.findById(id).orElseThrow().getEmbeddingStatus())
+                .isNull();
+        assertThat(dialogueSessionRepository.findById(id).orElseThrow().getStatus())
+                .isEqualTo(DialogueStatus.IN_PROGRESS);
+        assertThat(embeddingJobs.dueIds(20)).isEmpty();
+    }
+
+    @Test
+    void queuesOnlyFinishedSessionsWithTurns() throws Exception {
+        TestUser user = setupUserWithProfile("embedding@example.com", "embedding");
+        long emptyId = startSession(user, "YEONGCHEOL");
+        finishSession(user, emptyId, "COMPLETED");
+        assertThat(dialogueSessionRepository.findById(emptyId).orElseThrow().getEmbeddingStatus())
+                .isNull();
+        long id = startSession(user, "YEONGCHEOL");
+        submitTurn(user, id, "오늘 기분은 어떠니?", "mood_okay", "괜찮아요", 0);
+        finishSession(user, id, "COMPLETED");
+        assertThat(
+                        dialogueSessionRepository.findDueEmbeddingIds(
+                                java.time.LocalDateTime.now().plusSeconds(1), 20))
+                .containsExactly(id);
+        var finished = dialogueSessionRepository.findById(id).orElseThrow();
+        assertThat(finished.getStatus()).isEqualTo(DialogueStatus.FINISHED);
+        assertThat(finished.getEmbeddingStatus()).isEqualTo(EmbeddingStatus.PENDING);
+        assertThat(finished.getEmbeddingNextRetryAt()).isEqualTo(finished.getEndedAt());
+        assertThat(embeddingJobs.load(id).turnCount()).isEqualTo(1);
+        embeddingJobs.record(id, false);
+        assertThat(embeddingJobs.dueIds(20)).isEmpty();
+        assertThat(
+                        dialogueSessionRepository.findDueEmbeddingIds(
+                                java.time.LocalDateTime.now().plusMinutes(2), 20))
+                .containsExactly(id);
+        embeddingJobs.record(id, true);
+        assertThat(dialogueSessionRepository.findById(id).orElseThrow().getEmbeddingStatus())
+                .isEqualTo(EmbeddingStatus.COMPLETED);
+        assertThat(
+                        dialogueSessionRepository.findDueEmbeddingIds(
+                                java.time.LocalDateTime.now().plusMinutes(2), 20))
+                .isEmpty();
+    }
 
     @Test
     @DisplayName("등대지기 종료 — closingLines 만 반환, 마음엽서/분석 결과 없음")

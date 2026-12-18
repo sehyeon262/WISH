@@ -144,8 +144,13 @@ gms:
 ai:
   dialogue:
     base-url: ${AI_DIALOGUE_BASE_URL:}
-    # 임베딩 호출 timeout. fire-and-forget 이라 사용자 응답에는 영향 없지만, ThreadPool 점유를 풀어주기 위해 10초 캡.
     timeout-seconds: ${AI_DIALOGUE_TIMEOUT_SECONDS:30}
+    embedding:
+      # AI base-url 미설정 시 작업을 소비하지 않는다. 한 인스턴스에서만 활성화한다.
+      enabled: ${EMBEDDING_ENABLED:true}
+      interval-ms: ${EMBEDDING_INTERVAL_MS:10000}
+      batch-size: ${EMBEDDING_BATCH_SIZE:20}
+      retry-seconds: ${EMBEDDING_RETRY_SECONDS:10,30,60}
   # 보호자 주간 리포트 AI 요약 (S14P31E103-745). dialogue 와 동일한 AI 서버지만 timeout 이 다르고 동기 호출이라
   # 별도 RestClient 빈으로 운영한다. base-url 미설정 시 AI_DIALOGUE_BASE_URL 로 fallback — 보통 같은 서버라 한 번에 주입.
   report:

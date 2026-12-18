@@ -40,20 +40,6 @@ public class DialogueEmotionAnalysisService {
         analyzeAndPublish(userId, patientProfileId, sessionId, npcName, turns);
     }
 
-    @Async("aiDialogueTaskExecutor")
-    public void analyzePublishThenEmbedAsync(
-            Long userId,
-            Long patientProfileId,
-            Long sessionId,
-            NpcName npcName,
-            List<DialogueTurn> turns) {
-        try {
-            analyzeAndPublish(userId, patientProfileId, sessionId, npcName, turns);
-        } finally {
-            aiDialogueClient.embedSession(patientProfileId, sessionId, npcName, turns);
-        }
-    }
-
     private void analyzeAndPublish(
             Long userId,
             Long patientProfileId,

@@ -26,6 +26,8 @@ services:
       - .env.dev
     environment:
       APP_ENV: dev
+    volumes:
+      - dialogue_vectors_dev:/app/data/vector_store
     networks:
       - e103-platform-network
 
@@ -122,6 +124,7 @@ services:
       - e103-dev-network
 
 volumes:
+  dialogue_vectors_dev:
   postgres_dev_data:
   redis_dev_data:
 
