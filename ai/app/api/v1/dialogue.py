@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 @router.post("/embed-session", response_model=EmbedSessionResponse)
-async def embed_session(request: EmbedSessionRequest) -> EmbedSessionResponse:
+def embed_session(request: EmbedSessionRequest) -> EmbedSessionResponse:
     turns = [t.model_dump() for t in request.turns]
     try:
         dialogue_vector_store.add_session(
@@ -38,18 +38,18 @@ async def embed_session(request: EmbedSessionRequest) -> EmbedSessionResponse:
             embedded_turns=len(turns),
             message="임베딩 완료",
         )
-    except Exception as e:
-        logger.error("[EmbedSession] 실패 (session_id=%d): %s", request.session_id, e)
+    except Exception:
+        logger.exception("[EmbedSession] 실패 (session_id=%d)", request.session_id)
         return EmbedSessionResponse(
             success=False,
             session_id=request.session_id,
             embedded_turns=0,
-            message=f"임베딩 실패: {str(e)}",
+            message="임베딩 실패",
         )
 
 
 @router.post("/search-memory", response_model=SearchMemoryResponse)
-async def search_memory(request: SearchMemoryRequest) -> SearchMemoryResponse:
+def search_memory(request: SearchMemoryRequest) -> SearchMemoryResponse:
     results = dialogue_vector_store.search(
         patient_profile_id=request.patient_profile_id,
         query=request.query,
