@@ -74,12 +74,14 @@ function appendHistory(
   return merged.slice(-MAX_CONVERSATION_HISTORY_TURNS)
 }
 
-function getDemoTurnIndex(history: LighthouseChatHistoryItem[]) {
-  return history.filter(item => item.role === 'user').length
+function isLiveVoice() {
+  // An absent or misspelled setting must never start uploading recordings.
+  return import.meta.env.VITE_LIGHTHOUSE_STT_MODE === 'live'
 }
 
 export function getLighthouseDemoTranscript(stepCount: number): string | undefined {
-  return LIGHTHOUSE_DEMO_CHAT_SCRIPT[stepCount]?.userMessage
+  if (isLiveVoice()) return undefined
+  return LIGHTHOUSE_DEMO_CHAT_SCRIPT[stepCount]?.userMessage ?? ''
 }
 
 export function useLighthouseEmotionSession({
@@ -146,6 +148,8 @@ export function useLighthouseEmotionSession({
       abortControllerRef.current?.abort()
       abortControllerRef.current = controller
 
+      // Hide the recorder now, even if the finish request takes time.
+      setState(prev => ({ ...prev, status: 'submitting_chat' }))
       try {
         const result = await finishLighthouseEmotionSession(
           targetSessionId,
@@ -242,9 +246,14 @@ export function useLighthouseEmotionSession({
     async (transcript: string) => {
       const targetSessionId = sessionIdRef.current
       const historyBeforeUser = conversationHistoryRef.current
-      const demoTurn = LIGHTHOUSE_DEMO_CHAT_SCRIPT[getDemoTurnIndex(historyBeforeUser)]
-      const trimmed = (demoTurn?.userMessage ?? transcript).trim().slice(0, MAX_USER_MESSAGE_LENGTH)
-      if (!targetSessionId || trimmed.length === 0) return
+      const live = isLiveVoice()
+      const demoTurn = live
+        ? undefined
+        : LIGHTHOUSE_DEMO_CHAT_SCRIPT[historyBeforeUser.filter(item => item.role === 'user').length]
+      if (!live && !demoTurn) return
+      const trimmed = transcript.trim()
+      if (!targetSessionId || !trimmed || trimmed.length > MAX_USER_MESSAGE_LENGTH) return
+      if (demoTurn && trimmed !== demoTurn.userMessage) return
 
       const previousQuestion = lastNpcQuestionRef.current
       const historyAfterUser = appendHistory(historyBeforeUser, {

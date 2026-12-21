@@ -414,19 +414,27 @@ export async function transcribeLighthouseAudio(
       : 'audio.webm'
   formData.append('file', audio, filename)
 
-  const response = await fetch(`${AI_BASE_URL}/dialogue/transcribe`, {
-    method: 'POST',
-    body: formData,
-    signal,
-  })
+  // Include upload and reading the response, beyond the default 30s upstream budget.
+  const request = new AbortController()
+  const cancel = () => request.abort()
+  if (signal?.aborted) cancel()
+  signal?.addEventListener('abort', cancel, { once: true })
+  const timer = window.setTimeout(cancel, 40_000)
+  try {
+    const response = await fetch(`${AI_BASE_URL}/dialogue/transcribe`, {
+      method: 'POST',
+      body: formData,
+      signal: request.signal,
+    })
+    if (!response.ok) throw new Error('Failed to transcribe lighthouse audio.')
 
-  if (!response.ok) {
-    throw new Error('Failed to transcribe lighthouse audio.')
+    const body = (await response.json()) as { text?: string; is_fallback?: boolean }
+    if (body.is_fallback) return ''
+    return typeof body.text === 'string' ? body.text : ''
+  } finally {
+    window.clearTimeout(timer)
+    signal?.removeEventListener('abort', cancel)
   }
-
-  const body = (await response.json()) as { text?: string; is_fallback?: boolean }
-  if (body.is_fallback) return ''
-  return typeof body.text === 'string' ? body.text : ''
 }
 
 export async function chatWithLighthouseLlm(

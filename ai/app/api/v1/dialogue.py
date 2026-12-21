@@ -13,6 +13,7 @@ from app.schemas.dialogue import (
 )
 from app.schemas.dialogue_chat import ChatRequest, ChatResponse
 from app.schemas.dialogue_stt import TranscribeResponse
+from app.api.v1.audio_upload import read_audio
 from app.services.dialogue.vector_store import dialogue_vector_store
 from app.services.dialogue.chat_service import generate_response
 from app.services.dialogue.emotion_service import summarize_dialogue_emotion
@@ -87,9 +88,13 @@ async def emotion_summary(
     return await summarize_dialogue_emotion(request)
 
 
-@router.post("/transcribe", response_model=TranscribeResponse)
+@router.post(
+    "/transcribe",
+    response_model=TranscribeResponse,
+    responses={413: {"description": "Recording exceeds 5 MiB"}},
+)
 async def transcribe(file: UploadFile = File(...)) -> TranscribeResponse:
-    audio_bytes = await file.read()
+    audio_bytes = await read_audio(file)
     text, is_fallback = await transcribe_audio(
         audio_bytes=audio_bytes,
         filename=file.filename or "audio.webm",
