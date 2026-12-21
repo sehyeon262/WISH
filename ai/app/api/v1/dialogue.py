@@ -1,7 +1,11 @@
 import logging
+from contextlib import asynccontextmanager
+from time import perf_counter
 
-from fastapi import APIRouter, File, UploadFile
+from fastapi import APIRouter, FastAPI, File, UploadFile
+from fastapi.concurrency import run_in_threadpool
 
+from app.core.config import settings
 from app.schemas.dialogue import (
     EmbedSessionRequest,
     EmbedSessionResponse,
@@ -14,12 +18,29 @@ from app.schemas.dialogue import (
 from app.schemas.dialogue_chat import ChatRequest, ChatResponse
 from app.schemas.dialogue_stt import TranscribeResponse
 from app.services.dialogue.vector_store import dialogue_vector_store
+from app.services.dialogue.embedder import embed_text
 from app.services.dialogue.chat_service import generate_response
 from app.services.dialogue.emotion_service import summarize_dialogue_emotion
 from app.services.dialogue.stt_service import transcribe_audio
 
-router = APIRouter(prefix="/dialogue", tags=["Dialogue RAG"])
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def dialogue_lifespan(_app: FastAPI):
+    if settings.dialogue_embedding_warmup:
+        started = perf_counter()
+        try:
+            # 실제 세션을 저장하지 않고 첫 추론까지 준비한다.
+            await run_in_threadpool(embed_text, "안녕하세요.")
+        except Exception:
+            logger.exception("[Embedder] 사전 준비 실패, 다음 임베딩 요청에서 재시도")
+        else:
+            logger.info("[Embedder] 사전 준비 완료 (%.2fs)", perf_counter() - started)
+    yield
+
+
+router = APIRouter(prefix="/dialogue", tags=["Dialogue RAG"], lifespan=dialogue_lifespan)
 
 
 @router.post("/embed-session", response_model=EmbedSessionResponse)
