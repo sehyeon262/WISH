@@ -153,7 +153,7 @@ def test_taegeuk1_checkpoint_matches_resource_dimensions() -> None:
         pytest.skip("torch is not installed in this environment")
 
     resources = load_taegeuk1_resources()
-    checkpoint = stgcn_taegeuk1.torch.load(STGCN_CHECKPOINT_PATH, map_location="cpu")
+    checkpoint = stgcn_taegeuk1.torch.load(STGCN_CHECKPOINT_PATH, map_location="cpu", weights_only=True)
     state_dict = checkpoint.get("model_state_dict") or checkpoint.get("state_dict") or checkpoint
 
     assert state_dict["head.weight"].shape[0] == len(resources.class_names)

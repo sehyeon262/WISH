@@ -1,6 +1,6 @@
 """채점에 필요한 정적 자산(templates / stats) 로딩 및 메모리 캐시.
 
-채점 시 매번 디스크에서 읽지 않도록 ``@lru_cache`` 로 캐시한다. 자산 위치는
+채점 시 매번 디스크에서 읽지 않도록 ``@asset_cache`` 로 캐시한다. 자산 위치는
 ``ai/app/resources/taegeuk1/`` 패키지 기준 상대 경로.
 
 자산 종류
@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import json
 import logging
-from functools import lru_cache
 from pathlib import Path
 from typing import Mapping
 
 import numpy as np
+
+from app.models.taegeuk1.cache import asset_cache
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +35,7 @@ ERROR_STATS_PATH = STATS_DIR / "error_stats.json"
 
 # ---------- templates (.npy) ----------
 
-@lru_cache(maxsize=None)
+@asset_cache(maxsize=None)
 def get_template(action_name: str) -> np.ndarray:
     """동작 이름으로 기준 템플릿 시퀀스 반환 (메모리 캐시).
 
@@ -65,7 +66,7 @@ def list_template_actions() -> list[str]:
 
 # ---------- stats (.json) ----------
 
-@lru_cache(maxsize=1)
+@asset_cache(maxsize=1)
 def get_distance_stats() -> Mapping[str, Mapping[str, float]]:
     """DTW 거리 percentile 통계 (전체).
 
@@ -75,7 +76,7 @@ def get_distance_stats() -> Mapping[str, Mapping[str, float]]:
     return _load_stats_json(DISTANCE_STATS_PATH, label="distance_stats")
 
 
-@lru_cache(maxsize=1)
+@asset_cache(maxsize=1)
 def get_error_stats() -> Mapping[str, Mapping[str, float]]:
     """LSTM 재구성 오차 percentile 통계 (전체)."""
     return _load_stats_json(ERROR_STATS_PATH, label="error_stats")
