@@ -13,25 +13,23 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """서버 시작 시 태극 1장 채점 자산을 메모리에 사전 로드한다.
+    """카메라 분석과 /score의 자료를 독립적으로 준비한다."""
+    from app.models.taegeuk1.loader import load_all_models
+    from app.services.taekwondo.scoring.resources import preload_resources
+    from app.services.taekwondo.stgcn_taegeuk1 import load_taegeuk1_resources
 
-    cold start 제거가 목적. 자산 로드 실패해도 서버는 계속 동작하며, 첫 채점
-    요청 시 lazy 로딩으로 fallback 한다 (개발/테스트 환경 친화).
+    # 게임의 input_normalized=False 경로는 ST-GCN 가중치를 사용하지 않는다.
+    tasks = [("동작 분석 기준 자료", load_taegeuk1_resources)]
+    if settings.taekwondo_score_preload:
+        tasks.extend([("LSTM 가중치", load_all_models), ("채점 템플릿과 통계", preload_resources)])
 
-    관련 이슈: S14P31E103-341
-    """
-    try:
-        from app.models.taegeuk1.loader import load_all_models
-        from app.services.taekwondo.scoring.resources import preload_resources
-
-        logger.info("태극 1장 채점 자산 사전 로드 시작")
-        load_all_models()
-        preload_resources()
-        logger.info("태극 1장 채점 자산 사전 로드 완료")
-    except Exception as exc:  # noqa: BLE001 — 자산 누락은 경고만, 서버는 계속
-        logger.warning(
-            "태극 1장 사전 로드 실패 (lazy 로딩으로 fallback): %s", exc
-        )
+    for label, prepare in tasks:
+        try:
+            prepare()
+            logger.info("태극 1장 %s 준비 완료", label)
+        except Exception:
+            # 예외는 캐시에 저장되지 않는다. 실패한 종류만 요청 시 다시 시도한다.
+            logger.warning("태극 1장 %s 준비 실패, 요청 시 재시도", label, exc_info=True)
 
     yield
 

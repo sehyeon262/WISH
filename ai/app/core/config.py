@@ -23,6 +23,8 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5173",
     ]
 
+    taekwondo_score_preload: bool = True
+
     @field_validator("cors_origins", mode="before")
     @classmethod
     def parse_cors_origins(cls, v: object) -> List[str]:
