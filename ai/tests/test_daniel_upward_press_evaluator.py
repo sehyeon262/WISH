@@ -56,8 +56,12 @@ def test_daniel_upward_press_holds_and_completes_after_target_duration() -> None
         hold_last_timestamp_ms=holding_result.hold_last_timestamp_ms,
     )
 
+    # Session time starts at the neutral frame, independently of the pose label.
+    assert baseline_result.hold_last_timestamp_ms == 0
     assert holding_result.state == "holding"
-    assert holding_result.hold_duration_ms == 0
+    assert holding_result.frame_label == "motion_present"
+    assert holding_result.hold_duration_ms == 100
+    assert holding_result.hold_completed is False
     assert complete_result.state == "complete"
     assert complete_result.hold_duration_ms == 150
     assert complete_result.hold_completed is True

@@ -1,4 +1,9 @@
+import pytest
+
 from app.services.gymnastics.evaluators.daniel_left_side_bend import DanielLeftSideBendEvaluator
+from app.services.gymnastics.features.daniel_left_side_bend_features import (
+    extract_daniel_left_side_bend_features,
+)
 from app.services.gymnastics.types import HipCenter, NormalizedLandmark, NormalizedPoseFrame
 
 
@@ -53,14 +58,28 @@ def test_daniel_left_side_bend_holds_and_completes_after_target_duration() -> No
         hold_last_timestamp_ms=holding_result.hold_last_timestamp_ms,
     )
 
+    # Session time starts at the neutral frame, independently of the pose label.
+    assert baseline_result.hold_last_timestamp_ms == 0
     assert holding_result.state == "holding"
-    assert holding_result.hold_duration_ms == 0
+    assert holding_result.frame_label == "motion_present"
+    assert holding_result.hold_duration_ms == 100
+    assert holding_result.hold_completed is False
     assert complete_result.state == "complete"
     assert complete_result.hold_duration_ms == 150
     assert complete_result.hold_completed is True
 
 
-def test_daniel_left_side_bend_sets_lean_left_candidate_when_tilt_is_too_small() -> None:
+@pytest.mark.parametrize(
+    ("tilt", "state", "label", "feedback"),
+    [
+        (0.16, "idle", "attempting", "LEAN_LEFT_MORE"),
+        (0.18, "holding", "motion_present", None),
+        (0.21, "holding", "motion_present", None),
+    ],
+)
+def test_daniel_left_side_bend_respects_tilt_threshold(
+    tilt: float, state: str, label: str, feedback: str | None
+) -> None:
     evaluator = DanielLeftSideBendEvaluator()
 
     baseline_result = evaluator.evaluate(
@@ -69,8 +88,15 @@ def test_daniel_left_side_bend_sets_lean_left_candidate_when_tilt_is_too_small()
         step_count=0,
         target_steps=1,
     )
-    weak_result = evaluator.evaluate(
-        frame=build_left_side_bend_frame(timestamp_ms=100, pose="weak_left_bend"),
+    # The fixture's shoulder midpoint is -0.21. Shift the upper body together
+    # to vary only the tilt while keeping the elbow angles and wrist heights.
+    frame = build_left_side_bend_frame(timestamp_ms=100, pose="near_threshold_left_bend")
+    for name, point in frame.landmarks.items():
+        if name.endswith(("SHOULDER", "ELBOW", "WRIST")):
+            point.x += 0.21 - tilt
+    assert extract_daniel_left_side_bend_features(frame).torso_tilt == pytest.approx(tilt)
+    result = evaluator.evaluate(
+        frame=frame,
         previous_state=baseline_result.state,
         step_count=0,
         target_steps=1,
@@ -79,8 +105,9 @@ def test_daniel_left_side_bend_sets_lean_left_candidate_when_tilt_is_too_small()
         reference_scale=baseline_result.reference_scale,
     )
 
-    assert weak_result.state == "idle"
-    assert weak_result.candidate_feedback_code == "LEAN_LEFT_MORE"
+    assert result.state == state
+    assert result.frame_label == label
+    assert result.candidate_feedback_code == feedback
 
 
 def test_daniel_left_side_bend_sets_keep_hands_overhead_candidate_when_hands_are_low() -> None:
@@ -142,8 +169,11 @@ def test_daniel_left_side_bend_keeps_holding_when_elbow_angle_is_temporarily_mis
     )
 
     assert holding_result.state == "holding"
+    assert holding_result.hold_duration_ms == 100
     assert recovered_result.state == "holding"
-    assert recovered_result.hold_duration_ms == 100
+    assert recovered_result.frame_label == "motion_present"
+    assert recovered_result.hold_duration_ms == 200
+    assert recovered_result.hold_completed is False
 
 
 def build_left_side_bend_frame(
@@ -169,7 +199,7 @@ def build_left_side_bend_frame(
             "LEFT_WRIST": landmark("LEFT_WRIST", -0.58, -1.92, 0.03),
             "RIGHT_WRIST": landmark("RIGHT_WRIST", 0.18, -1.96, 0.03),
         }
-    elif pose == "weak_left_bend":
+    elif pose == "near_threshold_left_bend":
         landmarks = {
             "LEFT_SHOULDER": landmark("LEFT_SHOULDER", -0.66, -1.08, 0.0),
             "RIGHT_SHOULDER": landmark("RIGHT_SHOULDER", 0.24, -1.12, 0.0),
