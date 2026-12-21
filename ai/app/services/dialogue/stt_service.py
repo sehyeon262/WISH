@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 
@@ -12,7 +13,7 @@ GMS_OPENAI_BASE_URL = os.getenv(
 )
 GMS_API_KEY = os.getenv("GMS_KEY", "")
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "whisper-1")
-# 30초 짧은 발화 + 네트워크 여유. dialogue chat (5초) 보다 길게.
+# 외부 변환 요청 전체의 대기 한도. 녹음 시간은 포함하지 않는다.
 WHISPER_TIMEOUT = int(os.getenv("WHISPER_TIMEOUT_SECONDS", "30"))
 WHISPER_LANGUAGE = os.getenv("WHISPER_LANGUAGE", "ko")
 # 한국어 고유명사/도메인 어휘를 Whisper 에 미리 알려서 오인식을 줄인다.
@@ -35,7 +36,10 @@ async def transcribe_audio(
     실패 시 (key 미설정, timeout, HTTP 오류 등) ("", True) 를 돌려주어
     호출 측이 fallback UX 로 흐르게 한다. 예외를 위로 던지지 않는다.
     """
-    if not GMS_API_KEY:
+    if not audio_bytes:
+        logger.info("[STT] 빈 녹음")
+        return "", True
+    if not GMS_API_KEY.strip():
         logger.warning("[STT] GMS_KEY 미설정 — Whisper 비활성")
         return "", True
 
@@ -50,7 +54,11 @@ async def transcribe_audio(
         files["prompt"] = (None, WHISPER_PROMPT)
 
     try:
-        async with httpx.AsyncClient(timeout=WHISPER_TIMEOUT) as client:
+        # Bound total time even when the upstream keeps sending small chunks.
+        async with (
+            asyncio.timeout(WHISPER_TIMEOUT),
+            httpx.AsyncClient(timeout=WHISPER_TIMEOUT) as client,
+        ):
             response = await client.post(
                 f"{GMS_OPENAI_BASE_URL}/audio/transcriptions",
                 headers=headers,
@@ -58,21 +66,17 @@ async def transcribe_audio(
             )
             response.raise_for_status()
             data = response.json()
-            text = (data.get("text") or "").strip()
-            if not text:
+            text = data.get("text") if isinstance(data, dict) else None
+            if not isinstance(text, str) or not text.strip():
                 logger.info("[STT] Whisper 결과 없음 (size=%d)", len(audio_bytes))
                 return "", True
-            return text, False
-    except httpx.TimeoutException:
+            return text.strip(), False
+    except (TimeoutError, httpx.TimeoutException):
         logger.warning("[STT] Whisper 타임아웃 (size=%d)", len(audio_bytes))
         return "", True
     except httpx.HTTPStatusError as e:
-        logger.error(
-            "[STT] Whisper HTTP %d — %s",
-            e.response.status_code,
-            e.response.text[:200] if e.response is not None else "",
-        )
+        logger.error("[STT] Whisper HTTP %d", e.response.status_code)
         return "", True
     except Exception as e:
-        logger.error("[STT] Whisper 호출 실패: %s", e)
+        logger.error("[STT] Whisper 호출 실패 (%s)", type(e).__name__)
         return "", True
