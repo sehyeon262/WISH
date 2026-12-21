@@ -3,11 +3,16 @@ import os
 from typing import List
 
 import httpx
+from anyio import CapacityLimiter, to_thread
 
 from app.schemas.dialogue_chat import ConversationTurn
 from app.services.dialogue.vector_store import dialogue_vector_store
 
 logger = logging.getLogger(__name__)
+
+# 단일 CPU 워커에서 채팅 검색은 기존처럼 한 번에 하나만 수행한다.
+# 대기하는 채팅이 일반 API의 작업 스레드를 점유하지 않도록 별도 한도를 둔다.
+_memory_search_limit = CapacityLimiter(1)
 
 GMS_BASE_URL = os.getenv("GMS_ANTHROPIC_BASE_URL", "https://gms.ssafy.io/gmsapi/api.anthropic.com/v1")
 GMS_API_KEY = os.getenv("GMS_KEY", "")
@@ -93,7 +98,9 @@ async def generate_response(
     user_message: str,
     conversation_history: List[ConversationTurn],
 ) -> tuple[str, bool]:
-    memories = _search_memories(patient_profile_id, user_message)
+    memories = await to_thread.run_sync(
+        _search_memories, patient_profile_id, user_message, limiter=_memory_search_limit
+    )
     system_prompt = _build_system_prompt(memories)
     messages = _build_messages(conversation_history, user_message)
 
