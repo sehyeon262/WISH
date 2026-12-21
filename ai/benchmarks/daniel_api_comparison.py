@@ -49,7 +49,7 @@ def capture(root, destination):
         response = client.post(BASE + route, json=body)
         assert response.status_code == status, (route, case, response.status_code, response.text)
         records.append({"path": route, "case": case, "request": body,
-                        "status": status, "response": response.json()})
+                        "status": response.status_code, "response": response.json()})
         return response.json()
 
     summary = {
@@ -131,6 +131,8 @@ def compare(before, after):
 
 
 def main():
+    if not __debug__:
+        raise SystemExit("Validation needs assertions. Disable -O and PYTHONOPTIMIZE.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-ai", type=Path, required=True, help="reference ai/ directory")
     parser.add_argument("--output", required=True, type=Path)
@@ -139,6 +141,8 @@ def main():
     if args.capture:
         capture(args.baseline_ai.resolve(), args.output)
         return
+    if args.baseline_ai.resolve() == AI or not (args.baseline_ai / "app/api/v1/gymnastics_daniel.py").is_file():
+        parser.error("Use a separate reference ai/ directory containing gymnastics_daniel.py.")
     args.output.mkdir(parents=True, exist_ok=True)
     snapshots = []
     for label, root in (("before", args.baseline_ai), ("after", AI)):

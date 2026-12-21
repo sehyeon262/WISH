@@ -1,10 +1,14 @@
 """HTTP contract shared by the five game endpoints and the Daniel debug endpoint."""
 
+from types import SimpleNamespace
+from typing import get_args
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.v1 import gymnastics, gymnastics_daniel
+from app.schemas.gymnastics.daniel import DanielStretchMotionId
 
 
 # Independent of the server registry. In particular, left/right use a different word order.
@@ -120,3 +124,23 @@ def test_unknown_motion_is_a_schema_error(operation):
     response = client.post(f"{BASE}/daniel/{operation}", json={"motion_id": "not-a-motion"})
     assert response.status_code == 422
     assert any(item["loc"] == ["body", "motion_id"] for item in response.json()["detail"])
+
+
+def test_motion_list_covers_schema_and_both_operations():
+    assert {motion_id for _, motion_id, _ in MOTIONS} == set(get_args(DanielStretchMotionId))
+    expected = {
+        f"{BASE}/{segment}/{operation}"
+        for segment in ["daniel", *(item[0] for item in MOTIONS)]
+        for operation in ("evaluate", "summary")
+    }
+    paths = [route.path for route in app.routes if route.path.startswith(f"{BASE}/daniel")]
+    assert sorted(paths) == sorted(expected)
+
+
+def test_bad_server_features_are_not_reported_as_invalid_client_input(monkeypatch):
+    monkeypatch.setattr(
+        gymnastics_daniel, "extract_daniel_forward_press_features", lambda *a, **kw: SimpleNamespace()
+    )
+    with TestClient(app, raise_server_exceptions=False) as no_raise:
+        response = no_raise.post(f"{BASE}/daniel-forward-press/evaluate", json={"frame": frame()})
+    assert response.status_code == 500
