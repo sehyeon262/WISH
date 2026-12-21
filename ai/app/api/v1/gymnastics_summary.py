@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException
 
+from app.api.v1.gymnastics_daniel import DANIEL_MOTIONS
 from app.api.v1.gymnastics_shared import logger
 from app.schemas.gymnastics import (
     DanielStretchSummaryRequest,
@@ -7,13 +8,6 @@ from app.schemas.gymnastics import (
     MarchSummaryResponse,
     StretchMotionSummaryRequest,
     StretchMotionSummaryResponse,
-)
-from app.services.gymnastics.constants import (
-    DANIEL_FORWARD_BEND_MOTION_NAME,
-    DANIEL_FORWARD_PRESS_MOTION_NAME,
-    DANIEL_LEFT_SIDE_BEND_MOTION_NAME,
-    DANIEL_RIGHT_SIDE_BEND_MOTION_NAME,
-    DANIEL_UPWARD_PRESS_MOTION_NAME,
 )
 from app.services.gymnastics.summary import (
     build_march_motion_summary,
@@ -113,23 +107,15 @@ def _build_stretch_summary_endpoint(*, motion_id: str, motion_name: str):
     return summarize_stretch_motion
 
 
-_DANIEL_STRETCH_SUMMARY_SPECS = (
-    ("daniel-forward-press", "daniel_forward_press", DANIEL_FORWARD_PRESS_MOTION_NAME),
-    ("daniel-upward-press", "daniel_upward_press", DANIEL_UPWARD_PRESS_MOTION_NAME),
-    ("daniel-left-side-bend", "daniel_side_bend_left", DANIEL_LEFT_SIDE_BEND_MOTION_NAME),
-    ("daniel-right-side-bend", "daniel_side_bend_right", DANIEL_RIGHT_SIDE_BEND_MOTION_NAME),
-    ("daniel-forward-bend", "daniel_forward_bend", DANIEL_FORWARD_BEND_MOTION_NAME),
-)
-
 _DANIEL_STRETCH_MOTION_NAMES = {
-    motion_id: motion_name for _, motion_id, motion_name in _DANIEL_STRETCH_SUMMARY_SPECS
+    motion_id: motion.name for motion_id, motion in DANIEL_MOTIONS.items()
 }
 
-for route_segment, motion_id, motion_name in _DANIEL_STRETCH_SUMMARY_SPECS:
-    endpoint = _build_stretch_summary_endpoint(motion_id=motion_id, motion_name=motion_name)
-    endpoint.__name__ = f"summarize_{route_segment.replace('-', '_')}"
+for motion_id, motion in DANIEL_MOTIONS.items():
+    endpoint = _build_stretch_summary_endpoint(motion_id=motion_id, motion_name=motion.name)
+    endpoint.__name__ = f"summarize_{motion.segment.replace('-', '_')}"
     router.add_api_route(
-        f"/{route_segment}/summary",
+        f"/{motion.segment}/summary",
         endpoint,
         methods=["POST"],
         response_model=StretchMotionSummaryResponse,
