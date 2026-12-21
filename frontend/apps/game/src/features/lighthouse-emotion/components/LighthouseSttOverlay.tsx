@@ -1,5 +1,5 @@
 import { useEffect, useState, type CSSProperties } from 'react'
-import { transcribeLighthouseAudio } from '../lighthouseEmotionClient'
+import { MAX_USER_MESSAGE_LENGTH, transcribeLighthouseAudio } from '../lighthouseEmotionClient'
 import { useWhisperRecorder } from '../useWhisperRecorder'
 
 type LighthouseSttOverlayProps = {
@@ -114,7 +114,8 @@ export function LighthouseSttOverlay({
 }: LighthouseSttOverlayProps) {
   const [transcript, setTranscript] = useState<string>('')
   const { supported, status, errorMessage, start, stop, reset } = useWhisperRecorder({
-    transcribe: audio => Promise.resolve(scriptedTranscript ?? transcribeLighthouseAudio(audio)),
+    transcribe: (audio, signal) =>
+      Promise.resolve(scriptedTranscript ?? transcribeLighthouseAudio(audio, signal)),
     onFinalResult: text => {
       setTranscript(text)
     },
@@ -131,7 +132,8 @@ export function LighthouseSttOverlay({
 
   const isRecording = status === 'recording'
   const isTranscribing = status === 'transcribing'
-  const hasTranscript = transcript.length > 0 && status === 'idle'
+  const tooLong = transcript.length > MAX_USER_MESSAGE_LENGTH
+  const hasTranscript = transcript.length > 0 && !tooLong && status === 'idle'
   const buttonDisabled = disabled || !supported || status === 'denied' || isTranscribing
 
   const statusLine = !supported
@@ -146,14 +148,18 @@ export function LighthouseSttOverlay({
             ? '이렇게 말한 것 같아. 맞으면 보내고, 아니면 마이크를 다시 눌러줘!'
             : '마이크 그림을 누르고 말해봐!'
 
+  const recordingHint =
+    scriptedTranscript === undefined
+      ? '마이크를 다시 누르면 녹음이 음성 변환 서버로 전송돼요. 문장을 확인하고 보내세요.'
+      : '시연 중이에요. 녹음은 보내지 않고 준비된 문장을 보여줘요.'
   const hintNode = isRecording ? (
-    '천천히 말해도 괜찮아.'
+    recordingHint
   ) : isTranscribing ? (
     '잠시만 기다려줘.'
   ) : hasTranscript ? (
     <span style={transcriptTextStyle}>{transcript}</span>
   ) : (
-    '마이크를 누르고 말한 다음, 다시 누르면 영철 할아버지에게 전해져요.'
+    recordingHint
   )
 
   const handleClick = () => {
@@ -167,7 +173,7 @@ export function LighthouseSttOverlay({
   }
 
   const handleSubmit = () => {
-    if (!hasTranscript) return
+    if (!hasTranscript || disabled) return
     const text = transcript
     setTranscript('')
     reset()
@@ -208,7 +214,11 @@ export function LighthouseSttOverlay({
             이대로 보낼래!
           </button>
         ) : null}
-        {errorMessage ? <div style={errorTextStyle}>{errorMessage}</div> : null}
+        {errorMessage || tooLong ? (
+          <div role="alert" style={errorTextStyle}>
+            {tooLong ? '내용이 너무 길어. 짧게 나눠서 다시 말해 줄래?' : errorMessage}
+          </div>
+        ) : null}
       </div>
     </div>
   )

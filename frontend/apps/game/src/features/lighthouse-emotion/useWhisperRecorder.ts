@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 export type WhisperRecorderStatus = 'idle' | 'recording' | 'transcribing' | 'denied' | 'error'
 
 interface UseWhisperRecorderOptions {
-  transcribe: (audio: Blob) => Promise<string>
+  transcribe: (audio: Blob, signal: AbortSignal) => Promise<string>
   onFinalResult?: (transcript: string) => void
 }
 
@@ -32,54 +32,76 @@ function pickMimeType(): string | undefined {
   return undefined
 }
 
-/**
- * MediaRecorder 로 짧은 발화를 녹음하고, 사용자가 마이크를 다시 누르면 Blob 을 AI 서버 Whisper 프록시로 보내 텍스트를 받는다.
- * - 토글 동작: 클릭 → 녹음, 다시 클릭 → 정지 + 업로드
- * - `transcribe` 는 외부에서 주입(테스트 가능). 실패는 status='error' 로 가시화하고 onFinalResult 미호출.
- */
+interface Recording {
+  controller: AbortController
+  stream?: MediaStream
+  recorder?: MediaRecorder
+  stopRequested: boolean
+}
+
+function releaseMicrophone(recording: Recording) {
+  const { recorder, stream } = recording
+  if (recorder) {
+    recorder.ondataavailable = null
+    recorder.onerror = null
+    recorder.onstop = null
+    if (recorder.state !== 'inactive') {
+      try {
+        recorder.stop()
+      } catch {
+        // Always release the tracks even if stopping the recorder failed.
+      }
+    }
+  }
+  stream?.getTracks().forEach(track => track.stop())
+  recording.stream = undefined
+  recording.recorder = undefined
+}
+
 export function useWhisperRecorder({
   transcribe,
   onFinalResult,
 }: UseWhisperRecorderOptions): UseWhisperRecorderResult {
   const supported = isMediaRecorderSupported()
-
-  const recorderRef = useRef<MediaRecorder | null>(null)
-  const streamRef = useRef<MediaStream | null>(null)
-  const chunksRef = useRef<Blob[]>([])
-  const onFinalResultRef = useRef(onFinalResult)
-  const transcribeRef = useRef(transcribe)
-  const isMountedRef = useRef(true)
-
+  const active = useRef<Recording | null>(null)
   const [status, setStatus] = useState<WhisperRecorderStatus>('idle')
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
-  useEffect(() => {
-    onFinalResultRef.current = onFinalResult
-  }, [onFinalResult])
-
-  useEffect(() => {
-    transcribeRef.current = transcribe
-  }, [transcribe])
-
-  const stopStream = useCallback(() => {
-    streamRef.current?.getTracks().forEach(track => track.stop())
-    streamRef.current = null
+  // Hide/unmount cancels the entire attempt. Only an explicit stop may submit audio.
+  const cancel = useCallback(() => {
+    const recording = active.current
+    if (!recording) return
+    active.current = null
+    recording.controller.abort()
+    releaseMicrophone(recording)
   }, [])
+
+  useEffect(() => cancel, [cancel])
 
   const reset = useCallback(() => {
-    chunksRef.current = []
+    cancel()
     setStatus('idle')
     setErrorMessage(null)
-  }, [])
+  }, [cancel])
+
+  const fail = useCallback(
+    (message: string, denied = false) => {
+      cancel()
+      setStatus(denied ? 'denied' : 'error')
+      setErrorMessage(message)
+    },
+    [cancel],
+  )
 
   const start = useCallback(async () => {
-    if (!supported) return
+    if (!supported || active.current) return
+    const recording: Recording = { controller: new AbortController(), stopRequested: false }
+    active.current = recording
+    const { signal } = recording.controller
     setErrorMessage(null)
-    chunksRef.current = []
 
-    let stream: MediaStream
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
@@ -88,102 +110,72 @@ export function useWhisperRecorder({
           sampleRate: 16000,
         },
       })
-    } catch (e) {
-      const err = e as Error & { name?: string }
-      if (err.name === 'NotAllowedError' || err.name === 'SecurityError') {
-        setStatus('denied')
-        setErrorMessage('마이크를 쓸 수 있게 허락해 주세요.')
-      } else {
-        setStatus('error')
-        setErrorMessage('마이크를 시작하지 못했어요.')
-      }
-      return
-    }
-
-    streamRef.current = stream
-    const mimeType = pickMimeType()
-    const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream)
-    recorderRef.current = recorder
-
-    recorder.ondataavailable = event => {
-      if (event.data && event.data.size > 0) {
-        chunksRef.current.push(event.data)
-      }
-    }
-
-    recorder.onstop = () => {
-      const recorded = chunksRef.current
-      chunksRef.current = []
-      stopStream()
-
-      const blobType = recorder.mimeType || mimeType || 'audio/webm'
-      const blob = new Blob(recorded, { type: blobType })
-
-      if (blob.size === 0) {
-        if (isMountedRef.current) setStatus('idle')
+      // Browser permission prompts can outlive the overlay.
+      recording.stream = stream
+      if (signal.aborted) {
+        releaseMicrophone(recording)
         return
       }
 
-      if (isMountedRef.current) setStatus('transcribing')
-
-      void (async () => {
-        try {
-          const text = (await transcribeRef.current(blob)).trim()
-          if (!isMountedRef.current) return
-          if (text.length > 0) {
-            onFinalResultRef.current?.(text)
-          }
-          setStatus('idle')
-        } catch {
-          if (!isMountedRef.current) return
-          setStatus('error')
-          setErrorMessage('말을 글자로 바꾸지 못했어. 잠시 후 다시 말해 줄래?')
+      const mimeType = pickMimeType()
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream)
+      recording.recorder = recorder
+      const chunks: Blob[] = []
+      recorder.ondataavailable = event => {
+        if (event.data.size > 0) chunks.push(event.data)
+      }
+      recorder.onerror = () => {
+        if (!signal.aborted) fail('녹음이 끊겼어. 다시 말해 줄래?')
+      }
+      recorder.onstop = async () => {
+        if (signal.aborted) return
+        releaseMicrophone(recording)
+        if (!recording.stopRequested || chunks.length === 0) {
+          fail('녹음이 잘 안 됐어. 마이크를 누르고 다시 말해 줄래?')
+          return
         }
-      })()
-    }
 
-    recorder.start()
-    setStatus('recording')
-  }, [stopStream, supported])
+        const blob = new Blob(chunks, { type: recorder.mimeType || mimeType || 'audio/webm' })
+        try {
+          const text = (await transcribe(blob, signal)).trim()
+          if (signal.aborted) return
+          if (!text) {
+            fail('말을 알아듣지 못했어. 다시 말해 줄래?')
+            return
+          }
+          active.current = null
+          setStatus('idle')
+          onFinalResult?.(text)
+        } catch {
+          if (!signal.aborted) fail('말을 글자로 바꾸지 못했어. 잠시 후 다시 말해 줄래?')
+        }
+      }
+      recorder.start()
+      setStatus('recording')
+    } catch (error) {
+      if (signal.aborted) return
+      const name = (error as Error)?.name
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        fail('마이크를 쓸 수 있게 허락해 주세요.', true)
+      } else {
+        fail('마이크를 시작하지 못했어요. 다시 눌러 주세요.')
+      }
+    }
+  }, [supported, transcribe, onFinalResult, fail])
 
   const stop = useCallback(() => {
-    const recorder = recorderRef.current
-    if (recorder && recorder.state !== 'inactive') {
-      try {
-        recorder.stop()
-      } catch {
-        // recorder 가 이미 inactive 인 레이스 — onstop 가 알아서 정리됨.
-        stopStream()
-        setStatus('idle')
-      }
-      return
+    const recording = active.current
+    if (!recording?.recorder || recording.stopRequested) return
+    recording.stopRequested = true
+    setStatus('transcribing')
+    try {
+      recording.recorder.stop()
+    } catch {
+      fail('녹음을 마치지 못했어. 다시 말해 줄래?')
     }
-    stopStream()
-    setStatus('idle')
-  }, [stopStream])
+  }, [fail])
 
-  useEffect(() => {
-    isMountedRef.current = true
-    return () => {
-      isMountedRef.current = false
-      const recorder = recorderRef.current
-      if (recorder && recorder.state !== 'inactive') {
-        try {
-          recorder.stop()
-        } catch {
-          // noop
-        }
-      }
-      stopStream()
-    }
-  }, [stopStream])
-
-  return {
-    supported,
-    status,
-    errorMessage,
-    start,
-    stop,
-    reset,
-  }
+  return { supported, status, errorMessage, start, stop, reset }
 }
