@@ -15,6 +15,7 @@ from app.services.taekwondo.constants import (
     ACTION_LOW_BLOCK,
     ACTION_MIDDLE_PUNCH,
     ACTION_READY,
+    DEFAULT_MIN_CONFIDENCE,
     LEFT_ANKLE,
     LEFT_ELBOW,
     LEFT_HIP,
@@ -72,6 +73,9 @@ SEQUENCE_FINAL_LOW_MOTION_SCORE_CAP = 75.0
 SEQUENCE_FINAL_SINGLE_JOINT_MOTION_SCORE_CAP = 65.0
 SEQUENCE_FINAL_MIN_ACTIVE_JOINTS = 2
 SEQUENCE_FINAL_ACTIVE_JOINT_MIN_RANGE = 0.08
+# Use observed samples for motion evidence, before interpolation to 60 frames.
+BODY_MOTION_WINDOW = 5
+BODY_MOTION_JITTER_FACTOR = 2.0
 SEQUENCE_CENTERED_PROTOTYPE_WEIGHT = 0.65
 SEQUENCE_CENTERED_CAMERA_WEIGHT = 0.15
 SEQUENCE_CENTERED_TARGET_RULE_WEIGHT = 0.20
@@ -296,7 +300,8 @@ def analyze_taegeuk1_sequence(
     if movement_name not in resources.class_names:
         raise ValueError(f"Unknown Taegeuk 1 movement: {movement_name}")
 
-    seq = _coerce_sequence(sequence)
+    observed = _channels_first(sequence)
+    seq = _resample_channels_first(observed)
     if not input_normalized:
         seq = _normalize_camera_sequence(seq)
 
@@ -352,13 +357,17 @@ def analyze_taegeuk1_sequence(
         target_rule_score=target_rule_score,
         live_camera=not input_normalized,
     )
-    if not input_normalized:
-        score, scoring_method = _apply_sequence_motion_final_cap(
-            score,
-            scoring_method,
-            seq,
-            resources.keypoint_names,
-        )
+    body_cap = 100.0
+    if _expected_action_label(movement_name) != ACTION_READY:
+        body_cap = _body_motion_score_cap(observed, resources.keypoint_names)
+    score, scoring_method = _apply_sequence_motion_final_cap(
+        score,
+        scoring_method,
+        seq,
+        resources.keypoint_names,
+        live_camera=not input_normalized,
+        body_cap=body_cap,
+    )
 
     joint_error_rows = [
         {"joint": joint_name, "error": round(float(error), 6)}
@@ -400,22 +409,19 @@ def analyze_taegeuk1_sequence(
     )
 
 
-def _coerce_sequence(sequence: Any) -> np.ndarray:
+def _channels_first(sequence: Any) -> np.ndarray:
     arr = np.asarray(sequence, dtype=np.float32)
     if arr.ndim != 3:
         raise ValueError(f"sequence must be a 3D array, got shape={arr.shape}")
 
-    if arr.shape == TARGET_SEQUENCE_SHAPE:
-        return arr
-
     if arr.shape[0] == 3 and arr.shape[2] == TARGET_SEQUENCE_SHAPE[2]:
-        return _resample_channels_first(arr)
+        return arr
 
     if arr.shape[1] == TARGET_SEQUENCE_SHAPE[2] and arr.shape[2] in (2, 3):
         if arr.shape[2] == 2:
             visibility = np.ones((arr.shape[0], arr.shape[1], 1), dtype=np.float32)
             arr = np.concatenate([arr, visibility], axis=2)
-        return _resample_channels_first(np.transpose(arr, (2, 0, 1)))
+        return np.transpose(arr, (2, 0, 1))
 
     raise ValueError(
         "sequence must have shape (3, 60, 29), (3, T, 29), (T, 29, 3), or (T, 29, 2); "
@@ -428,7 +434,7 @@ def _resample_channels_first(sequence: np.ndarray, target_len: int = 60) -> np.n
     if channels != 3 or joints != TARGET_SEQUENCE_SHAPE[2]:
         raise ValueError(f"Unexpected sequence shape: {sequence.shape}")
     if frames == target_len:
-        return sequence.astype(np.float32)
+        return sequence.astype(np.float32, copy=False)
 
     old_x = np.linspace(0.0, 1.0, frames)
     new_x = np.linspace(0.0, 1.0, target_len)
@@ -642,9 +648,15 @@ def _apply_sequence_motion_final_cap(
     scoring_method: str,
     sequence: np.ndarray,
     keypoint_names: list[str],
+    *,
+    live_camera: bool = True,
+    body_cap: float = 100.0,
 ) -> tuple[float, str]:
     score = _safe_score(score, 0.0)
-    final_motion_cap = _sequence_final_motion_score_cap(sequence, keypoint_names)
+    # The original motion amount is calibrated in camera units only.
+    final_motion_cap = body_cap
+    if live_camera:
+        final_motion_cap = min(body_cap, _sequence_final_motion_score_cap(sequence, keypoint_names))
     if final_motion_cap < 100.0 and score > final_motion_cap:
         return final_motion_cap, "sequence_motion_limited"
     return score, scoring_method
@@ -784,6 +796,58 @@ def _target_rule_candidate_frame_indexes(frame_count: int, start_frame: int) -> 
     return sorted({int(round(frame_index)) for frame_index in sampled})
 
 
+def _body_motion_score_cap(sequence: np.ndarray, keypoint_names: list[str]) -> float:
+    """Require the same limb to move relative to both sides of the torso.
+
+    A drifting shoulder can tilt a single center axis and make *every* limb
+    appear to move. The unaffected side should still see a stationary limb.
+    """
+    reliable = np.isfinite(sequence).all(axis=0) & (sequence[2] >= DEFAULT_MIN_CONFIDENCE)
+    xy = np.where(reliable[None], sequence[:2], 0.0)
+    hips = [LEFT_HIP_INDEX, RIGHT_HIP_INDEX]
+    shoulders = [LEFT_SHOULDER_INDEX, RIGHT_SHOULDER_INDEX]
+    origins = xy[:, :, hips]
+    torso = xy[:, :, shoulders] - origins
+    lengths = np.linalg.norm(torso, axis=0)
+    valid = (reliable[:, hips] & reliable[:, shoulders] & (lengths > 1e-6)).all(axis=1)
+    if valid.sum() < TARGET_RULE_MIN_TRACKED_FRAMES_FOR_MOTION:
+        return TARGET_RULE_LOW_MOTION_SCORE_CAP
+
+    active = 0
+    for index in _motion_joint_indexes(keypoint_names):
+        tracked = valid & reliable[:, index]
+        if tracked.sum() < TARGET_RULE_MIN_TRACKED_FRAMES_FOR_MOTION:
+            continue
+
+        # Express each point along and across each hip-to-shoulder axis, in
+        # torso lengths. A shared pan, zoom or roll cancels out in this frame.
+        scale = lengths[tracked]
+        ux, uy = torso[:, tracked] / scale
+        dx, dy = (xy[:, tracked, index, None] - origins[:, tracked]) / scale
+        relative = np.stack([dx * uy - dy * ux, dx * ux + dy * uy], axis=-1)
+        if all(_has_sustained_motion(side) for side in relative.transpose(1, 0, 2)):
+            active += 1
+            if active >= SEQUENCE_FINAL_MIN_ACTIVE_JOINTS:
+                return 100.0
+    if active == 0:
+        return TARGET_RULE_LOW_MOTION_SCORE_CAP
+    return SEQUENCE_FINAL_SINGLE_JOINT_MOTION_SCORE_CAP
+
+
+def _has_sustained_motion(points: np.ndarray) -> bool:
+    steps = np.linalg.norm(np.diff(points, axis=0), axis=1)
+    # Two poses joined by a single cut are not evidence of a continuous action.
+    if steps.sum() - steps.max() < SEQUENCE_FINAL_ACTIVE_JOINT_MIN_RANGE:
+        return False
+
+    # Smooth short jitter, but keep the original step size as a local noise floor.
+    floor = max(SEQUENCE_FINAL_ACTIVE_JOINT_MIN_RANGE, BODY_MOTION_JITTER_FACTOR * np.median(steps))
+    if len(points) >= BODY_MOTION_WINDOW + TARGET_RULE_MIN_TRACKED_FRAMES_FOR_MOTION - 1:
+        points = np.lib.stride_tricks.sliding_window_view(points, BODY_MOTION_WINDOW, axis=0).mean(axis=-1)
+    lower, upper = np.percentile(points, (10, 90), axis=0)
+    return bool(np.linalg.norm(upper - lower) >= floor)
+
+
 def _sequence_final_motion_score_cap(sequence: np.ndarray, keypoint_names: list[str]) -> float:
     motion_amount = _sequence_motion_amount(sequence, keypoint_names)
     if not np.isfinite(motion_amount) or motion_amount <= 0.0:
@@ -853,7 +917,7 @@ def _sequence_active_joint_count(sequence: np.ndarray, keypoint_names: list[str]
     )
 
 
-def _sequence_joint_motion_ranges(sequence: np.ndarray, keypoint_names: list[str]) -> list[float]:
+def _motion_joint_indexes(keypoint_names: list[str]) -> list[int]:
     indexes = _landmark_indexes(
         keypoint_names,
         (
@@ -867,11 +931,12 @@ def _sequence_joint_motion_ranges(sequence: np.ndarray, keypoint_names: list[str
             RIGHT_ANKLE,
         ),
     )
-    if not indexes:
-        return []
+    return list(indexes.values())
 
+
+def _sequence_joint_motion_ranges(sequence: np.ndarray, keypoint_names: list[str]) -> list[float]:
     joint_ranges: list[float] = []
-    for index in indexes.values():
+    for index in _motion_joint_indexes(keypoint_names):
         points = _tracked_joint_points(sequence, index)
         if points is None or points.size == 0 or not np.isfinite(points).all():
             continue
