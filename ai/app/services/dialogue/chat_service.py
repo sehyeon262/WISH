@@ -1,9 +1,12 @@
 import logging
 import os
+from contextlib import nullcontext
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import List
 
 import httpx
-from anyio import CapacityLimiter, to_thread
+from anyio import CapacityLimiter, fail_after, to_thread
+from httpx import Limits
 
 from app.schemas.dialogue_chat import ConversationTurn
 from app.services.dialogue.vector_store import dialogue_vector_store
@@ -19,12 +22,16 @@ GMS_API_KEY = os.getenv("GMS_KEY", "")
 # 영철 자유 대화 chat 전용 모델. 응답이 1~2문장으로 짧아 Haiku 로 충분 (토큰/지연 절감).
 # 우선순위: DIALOGUE_CHAT_MODEL → 공용 GMS_ANTHROPIC_MODEL → Haiku 기본값.
 # BE 의 등대지기 LLM scene generation 은 별개로 공용 GMS_ANTHROPIC_MODEL 을 그대로 사용한다.
-GMS_MODEL = os.getenv(
-    "DIALOGUE_CHAT_MODEL",
-    os.getenv("GMS_ANTHROPIC_MODEL", "claude-haiku-4-5-20251001"),
+GMS_MODEL = (
+    os.getenv("DIALOGUE_CHAT_MODEL", "").strip()
+    or os.getenv("GMS_ANTHROPIC_MODEL", "").strip()
+    or "claude-haiku-4-5-20251001"
 )
 GMS_VERSION = os.getenv("GMS_ANTHROPIC_VERSION", "2023-06-01")
 GMS_TIMEOUT = int(os.getenv("GMS_ANTHROPIC_TIMEOUT_SECONDS", "5"))
+CHAT_MAX_CONNECTIONS = int(os.getenv("DIALOGUE_CHAT_MAX_CONNECTIONS", "4"))
+if GMS_TIMEOUT <= 0 or CHAT_MAX_CONNECTIONS <= 0:
+    raise ValueError("GMS_ANTHROPIC_TIMEOUT_SECONDS and DIALOGUE_CHAT_MAX_CONNECTIONS must be positive")
 
 FALLBACK_RESPONSE = "그렇구나. 좀 더 얘기해줄 수 있어?"
 
@@ -49,15 +56,33 @@ SYSTEM_PROMPT = """너는 WISH 마을의 등대지기 영철이다.
 괜찮아질 거야, 아프지 않을 거야, 죽음, 예후, 생존, 병이 낫는다, 약 복용."""
 
 
-def _build_system_prompt(memories: List[dict]) -> str:
-    if not memories:
-        return SYSTEM_PROMPT
+class _RejectCookies(DefaultCookiePolicy):
+    """연결만 재사용한다. 서버의 쿠키를 다음 아이의 요청으로 보내지 않는다."""
 
+    def set_ok(self, cookie, request):
+        return False
+
+
+def create_chat_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        timeout=GMS_TIMEOUT,
+        limits=Limits(max_connections=CHAT_MAX_CONNECTIONS, max_keepalive_connections=CHAT_MAX_CONNECTIONS),
+        cookies=CookieJar(policy=_RejectCookies()),
+    )
+
+
+def _build_system_prompt(memories: List[dict]) -> str:
     memory_lines = "\n".join(
         f"- {m['user_input']} (with {m['npc_name']})"
         for m in memories
-        if m.get("user_input")
+        if isinstance(m, dict)
+        and isinstance(m.get("user_input"), str)
+        and m["user_input"].strip()
+        and isinstance(m.get("npc_name"), str)
+        and m["npc_name"].strip()
     )
+    if not memory_lines:
+        return SYSTEM_PROMPT
     return f"{SYSTEM_PROMPT}\n\n이 아이의 과거 대화 기억:\n{memory_lines}"
 
 
@@ -78,25 +103,31 @@ def _search_memories(patient_profile_id: int, user_message: str) -> List[dict]:
             top_k=3,
         )
     except Exception as e:
-        logger.warning("[ChatService] RAG 검색 실패, 기억 없이 진행 (patient=%d): %s", patient_profile_id, e)
+        logger.warning("[ChatService] RAG 검색 실패, 기억 없이 진행 (%s)", type(e).__name__)
         return []
 
 
-def _extract_npc_message(data: dict) -> str | None:
+def _extract_npc_message(data: object) -> str | None:
+    if not isinstance(data, dict):
+        return None
     content = data.get("content")
     if not content or not isinstance(content, list):
         return None
     first = content[0]
     if not isinstance(first, dict) or first.get("type") != "text":
         return None
-    text = first.get("text", "").strip()
-    return text if text else None
+    text = first.get("text")
+    if not isinstance(text, str):
+        return None
+    return text.strip() or None
 
 
 async def generate_response(
     patient_profile_id: int,
     user_message: str,
     conversation_history: List[ConversationTurn],
+    *,
+    client: httpx.AsyncClient | None = None,
 ) -> tuple[str, bool]:
     memories = await to_thread.run_sync(
         _search_memories, patient_profile_id, user_message, limiter=_memory_search_limit
@@ -117,21 +148,21 @@ async def generate_response(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=GMS_TIMEOUT) as client:
-            response = await client.post(f"{GMS_BASE_URL}/messages", headers=headers, json=body)
-            response.raise_for_status()
-            data = response.json()
-            npc_message = _extract_npc_message(data)
-            if npc_message is None:
-                logger.warning("[ChatService] Claude 응답 구조 이상 (patient=%d)", patient_profile_id)
-                return FALLBACK_RESPONSE, True
+        # 풀 대기부터 마지막 바이트까지 한 번만 시간을 잰다. 앞의 기억 검색은 별도다.
+        with fail_after(GMS_TIMEOUT):
+            # API에서 전달한 클라이언트는 lifespan이 닫고, 직접 호출 시에만 여기서 열고 닫는다.
+            session = nullcontext(client) if client is not None else create_chat_client()
+            async with session as http:
+                response = await http.post(f"{GMS_BASE_URL}/messages", headers=headers, json=body)
+        response.raise_for_status()
+        npc_message = _extract_npc_message(response.json())
+        if npc_message is not None:
             return npc_message, False
-    except httpx.TimeoutException:
-        logger.warning("[ChatService] Claude 타임아웃 (patient=%d)", patient_profile_id)
-        return FALLBACK_RESPONSE, True
+        logger.warning("[ChatService] Claude 응답 구조 이상")
+    except (TimeoutError, httpx.TimeoutException):
+        logger.warning("[ChatService] Claude 타임아웃")
     except httpx.HTTPStatusError as e:
-        logger.error("[ChatService] Claude HTTP 오류 %d (patient=%d)", e.response.status_code, patient_profile_id)
-        return FALLBACK_RESPONSE, True
+        logger.warning("[ChatService] Claude HTTP 오류 %d", e.response.status_code)
     except Exception as e:
-        logger.error("[ChatService] Claude 호출 실패 (patient=%d): %s", patient_profile_id, e)
-        return FALLBACK_RESPONSE, True
+        logger.error("[ChatService] Claude 호출 실패 (%s)", type(e).__name__)
+    return FALLBACK_RESPONSE, True

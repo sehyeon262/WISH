@@ -173,13 +173,13 @@ class DialogueVectorStore:
         """
         index, docs = self._load(patient_profile_id)
         if index is None or index.ntotal == 0:
-            logger.debug("[VectorStore] 인덱스 없음 (patient=%d)", patient_profile_id)
+            logger.debug("[VectorStore] 인덱스 없음")
             return []
 
         try:
             query_vector = embed_text(query).reshape(1, -1)
         except Exception as e:
-            logger.error("[VectorStore] 쿼리 임베딩 실패: %s", e)
+            logger.error("[VectorStore] 쿼리 임베딩 실패 (%s)", type(e).__name__)
             return []
 
         k = min(top_k, index.ntotal)
