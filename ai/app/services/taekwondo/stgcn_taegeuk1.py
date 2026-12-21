@@ -15,12 +15,15 @@ from app.services.taekwondo.constants import (
     ACTION_LOW_BLOCK,
     ACTION_MIDDLE_PUNCH,
     ACTION_READY,
+    DEFAULT_MIN_CONFIDENCE,
     LEFT_ANKLE,
     LEFT_ELBOW,
     LEFT_HIP,
     LEFT_KNEE,
     LEFT_SHOULDER,
     LEFT_WRIST,
+    MIN_SCALE_REFERENCE,
+    REQUIRED_TAEKWONDO_TRACKING_POINTS,
     RIGHT_ANKLE,
     RIGHT_ELBOW,
     RIGHT_HIP,
@@ -54,6 +57,8 @@ RIGHT_SHOULDER_INDEX = 7
 LEFT_HIP_INDEX = 16
 RIGHT_HIP_INDEX = 17
 MIN_CAMERA_SCALE = 0.05
+MIN_CAMERA_COVERAGE = 0.5
+CAMERA_ANCHORS = (LEFT_SHOULDER_INDEX, RIGHT_SHOULDER_INDEX, LEFT_HIP_INDEX, RIGHT_HIP_INDEX)
 FINAL_FRAME_WINDOW = 10
 RULE_SCORE_START_RATIO = 0.35
 RULE_SCORE_CANDIDATE_FRAME_COUNT = 12
@@ -292,12 +297,20 @@ def analyze_taegeuk1_sequence(
     input_normalized: bool = True,
     pass_threshold: float = PASS_THRESHOLD_DEFAULT,
 ) -> Taegeuk1AnalyzeResult:
+    sequence = _numeric_pose_array(sequence, input_normalized=input_normalized)
     resources = load_taegeuk1_resources()
     if movement_name not in resources.class_names:
         raise ValueError(f"Unknown Taegeuk 1 movement: {movement_name}")
 
-    seq = _coerce_sequence(sequence)
+    observed = _channels_first(sequence)
+    seq = _resample_channels_first(observed)
     if not input_normalized:
+        observed = _camera_observations(observed, resources.keypoint_names)
+        if observed is None:
+            return _insufficient_tracking_result(
+                resources.class_names.index(movement_name), movement_name, session_id, pass_threshold,
+            )
+        seq = _mask_camera_gaps(observed, seq)
         seq = _normalize_camera_sequence(seq)
 
     scoring_joint_indexes = _core_scoring_joint_indexes(resources.keypoint_names)
@@ -400,22 +413,19 @@ def analyze_taegeuk1_sequence(
     )
 
 
-def _coerce_sequence(sequence: Any) -> np.ndarray:
+def _channels_first(sequence: Any) -> np.ndarray:
     arr = np.asarray(sequence, dtype=np.float32)
     if arr.ndim != 3:
         raise ValueError(f"sequence must be a 3D array, got shape={arr.shape}")
 
-    if arr.shape == TARGET_SEQUENCE_SHAPE:
-        return arr
-
     if arr.shape[0] == 3 and arr.shape[2] == TARGET_SEQUENCE_SHAPE[2]:
-        return _resample_channels_first(arr)
+        return arr
 
     if arr.shape[1] == TARGET_SEQUENCE_SHAPE[2] and arr.shape[2] in (2, 3):
         if arr.shape[2] == 2:
             visibility = np.ones((arr.shape[0], arr.shape[1], 1), dtype=np.float32)
             arr = np.concatenate([arr, visibility], axis=2)
-        return _resample_channels_first(np.transpose(arr, (2, 0, 1)))
+        return np.transpose(arr, (2, 0, 1))
 
     raise ValueError(
         "sequence must have shape (3, 60, 29), (3, T, 29), (T, 29, 3), or (T, 29, 2); "
@@ -428,7 +438,7 @@ def _resample_channels_first(sequence: np.ndarray, target_len: int = 60) -> np.n
     if channels != 3 or joints != TARGET_SEQUENCE_SHAPE[2]:
         raise ValueError(f"Unexpected sequence shape: {sequence.shape}")
     if frames == target_len:
-        return sequence.astype(np.float32)
+        return sequence.astype(np.float32, copy=False)
 
     old_x = np.linspace(0.0, 1.0, frames)
     new_x = np.linspace(0.0, 1.0, target_len)
@@ -439,6 +449,95 @@ def _resample_channels_first(sequence: np.ndarray, target_len: int = 60) -> np.n
     return out
 
 
+def _numeric_pose_array(sequence: Any, *, input_normalized: bool) -> np.ndarray:
+    try:
+        with np.errstate(over="raise"):
+            data = np.asarray(sequence, dtype=np.float32)
+    except (TypeError, ValueError, OverflowError, FloatingPointError) as exc:
+        raise ValueError("Expected a rectangular sequence of numeric pose coordinates") from exc
+    if data.size == 0:
+        raise ValueError("Pose sequence must contain at least one frame")
+    if input_normalized and not np.isfinite(data).all():
+        raise ValueError("Normalized pose coordinates must be finite")
+    # Leave room for camera scaling and squared distances in float32. Coordinates
+    # outside the image can be valid, so do not clip them to the unit square.
+    if np.any(np.abs(data[np.isfinite(data)]) > 1e6):
+        raise ValueError("Pose coordinates exceed the supported numeric range")
+    return data
+
+
+def _camera_observations(observed: np.ndarray, keypoint_names: list[str]) -> np.ndarray | None:
+    """Require actual evidence for each joint, including some complete poses."""
+    confidence = observed[2]
+    reliable = np.isfinite(observed).all(axis=0) & (confidence >= DEFAULT_MIN_CONFIDENCE) & (confidence <= 1)
+    anchors = reliable[:, CAMERA_ANCHORS].all(axis=1)
+    xy = np.where(anchors[None, :, None], observed[:2], 0.0)
+    shoulders = xy[:, :, LEFT_SHOULDER_INDEX] - xy[:, :, RIGHT_SHOULDER_INDEX]
+    hips = xy[:, :, LEFT_HIP_INDEX] - xy[:, :, RIGHT_HIP_INDEX]
+    width = np.maximum(np.linalg.norm(shoulders, axis=0), np.linalg.norm(hips, axis=0))
+    sides = xy[:, :, CAMERA_ANCHORS[:2]] - xy[:, :, CAMERA_ANCHORS[2:]]
+    torso_ok = (np.linalg.norm(sides, axis=0) > MIN_SCALE_REFERENCE).all(axis=1)
+    reliable &= (anchors & torso_ok & (width > MIN_SCALE_REFERENCE))[:, None]
+
+    required = list(_landmark_indexes(keypoint_names, REQUIRED_TAEKWONDO_TRACKING_POINTS).values())
+    coverage = reliable[:, required]
+    if len(required) != len(REQUIRED_TAEKWONDO_TRACKING_POINTS):
+        raise ValueError("Missing required joint definitions")
+    if coverage.all(axis=1).sum() < TARGET_RULE_MIN_TRACKED_FRAMES_FOR_MOTION:
+        return None
+    if np.any(coverage.mean(axis=0) < MIN_CAMERA_COVERAGE):
+        return None
+    return observed if reliable.all() else np.where(reliable[None], observed, 0.0)
+
+
+def _mask_camera_gaps(observed: np.ndarray, sampled: np.ndarray) -> np.ndarray:
+    if observed.shape[1] == sampled.shape[1]:
+        return observed
+    reliable = observed[2] > 0
+    if reliable.all():
+        return sampled
+    # Keep the ordinary linear interpolation between two visible endpoints.
+    # At a gap boundary take only the nearer observation, including its mask.
+    grid = np.linspace(0, observed.shape[1] - 1, sampled.shape[1])
+    left = np.floor(grid).astype(int)
+    right = np.ceil(grid).astype(int)
+    nearest = np.rint(grid).astype(int)
+    both = reliable[left] & reliable[right]
+    return np.where(both[None], sampled, observed[:, nearest, :])
+
+
+def _insufficient_tracking_result(
+    index: int, name: str, session_id: str | None, threshold: float,
+) -> Taegeuk1AnalyzeResult:
+    # Score is required by the existing client. Never turn its placeholder into
+    # a pass, even with a custom threshold of zero, or invent a corrective cue.
+    return Taegeuk1AnalyzeResult(
+        session_id=session_id,
+        target_movement_index=index,
+        target_movement_name=name,
+        predicted_movement_index=-1,
+        predicted_movement_name="",
+        confidence=0.0,
+        top3_predictions=[],
+        scored_movement_index=index,
+        scored_movement_name=name,
+        classification_match=False,
+        score=0.0,
+        prototype_score=0.0,
+        target_rule_score=None,
+        scoring_method="insufficient_tracking",
+        pass_threshold=round(float(threshold), 2),
+        passed=False,
+        distance=0.0,
+        worst_joint="",
+        joint_errors_top5=[],
+        body_part_scores={},
+        body_part_errors={},
+        weakest_body_part="",
+        feedback_summary="관절 위치를 충분히 확인하지 못했어요. 전신이 보이도록 한 뒤 다시 시도해 주세요.",
+    )
+
+
 def _normalize_camera_sequence(sequence: np.ndarray) -> np.ndarray:
     normalized = sequence.copy()
     xy = normalized[:2]
@@ -446,6 +545,8 @@ def _normalize_camera_sequence(sequence: np.ndarray) -> np.ndarray:
     scales: list[float] = []
 
     for frame_index in range(normalized.shape[1]):
+        if not np.all(normalized[2, frame_index, CAMERA_ANCHORS] >= DEFAULT_MIN_CONFIDENCE):
+            continue
         frame_xy = xy[:, frame_index, :]
         left_hip = frame_xy[:, LEFT_HIP_INDEX]
         right_hip = frame_xy[:, RIGHT_HIP_INDEX]
@@ -496,6 +597,8 @@ def _sequence_distance(
     xy_diff = sequence[:2] - prototype[:2]
     point_errors = np.sqrt(np.sum(xy_diff * xy_diff, axis=0))
     visibility = np.clip((sequence[2] + prototype[2]) / 2.0, 0.0, 1.0)
+    # A visible prototype cannot supply evidence for a missing observation.
+    visibility = np.where(sequence[2] > 0, visibility, 0.0)
     if joint_indexes is not None:
         point_errors = point_errors[:, joint_indexes]
         visibility = visibility[:, joint_indexes]
@@ -504,8 +607,7 @@ def _sequence_distance(
         joint_errors = (point_errors * visibility).sum(axis=0) / np.maximum(visibility.sum(axis=0), 1e-6)
         distance = float((point_errors * visibility).sum() / weight_sum)
     else:
-        joint_errors = point_errors.mean(axis=0)
-        distance = float(point_errors.mean())
+        raise ValueError("No visible scoring joints in sequence")
     return distance, joint_errors.astype(np.float32)
 
 
@@ -982,10 +1084,13 @@ def _max_arm_extension_delta(sequence: np.ndarray, keypoint_names: list[str]) ->
         if shoulder_index is None or wrist_index is None:
             continue
 
-        early_shoulder = _joint_phase_median(sequence, shoulder_index, 0.0, 0.35)
-        early_wrist = _joint_phase_median(sequence, wrist_index, 0.0, 0.35)
-        late_shoulder = _joint_phase_median(sequence, shoulder_index, 0.65, 1.0)
-        late_wrist = _joint_phase_median(sequence, wrist_index, 0.65, 1.0)
+        # Extension must compare the shoulder and wrist at the same instants.
+        paired = (sequence[2, :, shoulder_index] > 0) & (sequence[2, :, wrist_index] > 0)
+        visible = sequence[:, paired, :]
+        early_shoulder = _joint_phase_median(visible, shoulder_index, 0.0, 0.35)
+        early_wrist = _joint_phase_median(visible, wrist_index, 0.0, 0.35)
+        late_shoulder = _joint_phase_median(visible, shoulder_index, 0.65, 1.0)
+        late_wrist = _joint_phase_median(visible, wrist_index, 0.65, 1.0)
         if (
             early_shoulder is None
             or early_wrist is None
@@ -1034,26 +1139,19 @@ def _joint_phase_median(
     start_ratio: float,
     end_ratio: float,
 ) -> np.ndarray | None:
-    if sequence.ndim != 3 or sequence.shape[1] <= 0:
-        return None
-
-    frame_count = sequence.shape[1]
-    start = max(0, min(frame_count - 1, int(round(frame_count * start_ratio))))
-    end = max(start + 1, min(frame_count, int(round(frame_count * end_ratio))))
-    if end <= start:
-        return None
-
-    phase = sequence[:, start:end, :]
-    points = _tracked_joint_points(phase, joint_index)
+    # A missing prefix should not consume the entire early phase. Measure
+    # early and late positions over the observations available for this joint.
+    points = _tracked_joint_points(sequence, joint_index)
     if points is None:
         return None
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=RuntimeWarning)
-        median = np.nanmedian(points, axis=0)
-    if not np.isfinite(median).all():
+    frame_count = len(points)
+    start = max(0, min(frame_count - 1, int(round(frame_count * start_ratio))))
+    end = max(start + 1, min(frame_count, int(round(frame_count * end_ratio))))
+    if end - start < TARGET_RULE_MIN_TRACKED_FRAMES_FOR_MOTION:
         return None
-    return median.astype(np.float32)
+
+    return np.median(points[start:end], axis=0).astype(np.float32)
 
 
 def _expected_stance_label(movement_name: str) -> str | None:
@@ -1078,7 +1176,8 @@ def _expected_action_label(movement_name: str) -> str | None:
 
 def _sequence_to_pose_frame(sequence: np.ndarray, keypoint_names: list[str]) -> NormalizedPoseFrame:
     start = max(0, sequence.shape[1] - FINAL_FRAME_WINDOW)
-    frame_values = _safe_nanmedian(sequence[:, start:, :], axis=1)
+    tail = sequence[:, start:, :]
+    frame_values = _safe_nanmedian(np.where(tail[2:3] > 0, tail, np.nan), axis=1)
     return _frame_values_to_pose_frame(frame_values, keypoint_names)
 
 
@@ -1115,8 +1214,9 @@ def _frame_values_to_pose_frame(frame_values: np.ndarray, keypoint_names: list[s
             continue
 
         confidence = float(frame_values[2, index]) if frame_values.shape[0] > 2 else 0.0
-        if not np.isfinite(confidence):
-            confidence = 0.0
+        if not np.isfinite(confidence) or confidence <= 0.0:
+            missing_landmarks.append(landmark_name)
+            continue
         confidence = min(max(confidence, 0.0), 1.0)
 
         landmarks[landmark_name] = NormalizedLandmark(
