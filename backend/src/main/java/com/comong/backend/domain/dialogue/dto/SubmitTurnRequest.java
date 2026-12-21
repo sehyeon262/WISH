@@ -7,18 +7,15 @@ import jakarta.validation.constraints.Size;
 
 import io.swagger.v3.oas.annotations.media.Schema;
 
-/**
- * 한 턴(질문 → 선택)의 결과 제출 요청.
- *
- * <p>{@code questionText} 는 직전 화면에 노출되었던 질문을 FE 가 그대로 echo 한다. 등대지기는 BE 가 직전 응답으로 내려준 값, 마을 주민은 FE
- * 자체 스크립트의 질문 — 양쪽 다 FE 가 보내는 것으로 통일해 BE 가 매 턴마다 라우팅 테이블을 replay 하는 부담을 없앤다.
- */
+/** 한 턴의 기록. 자유 대화에서는 직전 답장이 다음 요청의 질문으로 돌아온다. */
+@ValidTurnFields
 public record SubmitTurnRequest(
-        @Schema(description = "직전 화면의 질문 텍스트 (FE echo)", example = "오늘 기분은 어떠니?")
+        @Schema(description = "직전 질문 (선택형 최대 1024자, 자유 발화 최대 2048자)", example = "오늘 기분은 어떠니?")
                 @NotBlank
-                @Size(max = 1024)
-                String questionText,
-        @Schema(description = "아이가 누른 선택지 정보") @NotNull @Valid SelectedChoiceRequest selectedChoice,
-        @Schema(description = "NPC response text generated after the child answer")
                 @Size(max = 2048)
-                String npcResponseText) {}
+                String questionText,
+        @Schema(description = "선택지 또는 자유 발화") @NotNull @Valid SelectedChoiceRequest selectedChoice,
+        @Schema(description = "아이의 말에 대한 NPC 답장. 자유 대화에서 출처를 명시하면 필수") @Size(max = 2048)
+                String npcResponseText,
+        @Schema(description = "게임이 보고한 자유 대화 답장 출처. CLAUDE 또는 FALLBACK, 생략 시 FALLBACK. 선택형은 무시")
+                String generatedBy) {}

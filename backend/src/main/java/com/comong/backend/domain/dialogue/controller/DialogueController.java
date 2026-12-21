@@ -4,7 +4,9 @@ import jakarta.validation.Valid;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -21,6 +23,7 @@ import com.comong.backend.domain.dialogue.dto.SubmitTurnRequest;
 import com.comong.backend.domain.dialogue.dto.SubmitTurnResponse;
 import com.comong.backend.domain.dialogue.service.DialogueService;
 import com.comong.backend.global.common.response.ApiResponse;
+import com.comong.backend.global.exception.GlobalErrorCode;
 import com.comong.backend.global.security.JwtTokenProvider.AuthenticatedUser;
 
 import io.swagger.v3.oas.annotations.Operation;
@@ -36,6 +39,12 @@ import lombok.RequiredArgsConstructor;
 public class DialogueController {
 
     private final DialogueService dialogueService;
+
+    // JSON 타입 오류는 @Valid 실행 전에 발생한다. 대화 요청의 원문은 응답에 노출하지 않는다.
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<ApiResponse<Void>> invalidBody() {
+        return ResponseEntity.badRequest().body(ApiResponse.error(GlobalErrorCode.INVALID_INPUT));
+    }
 
     @Operation(
             summary = "대화 세션 시작",
@@ -82,13 +91,12 @@ public class DialogueController {
     @Operation(
             summary = "대화 턴 제출",
             description =
-                    "아이가 누른 선택지를 저장하고 다음 장면을 반환한다."
-                            + " {@code shouldEndSession=true} 가 내려오면 FE 는 다음 호출을 finish 로 전환한다."
-                            + " 후속 장면에선 secondaryAction 이 항상 null.")
+                    "선택형은 선택지와 다음 장면을 처리한다. 등대지기 FREE_INPUT은 발화와 답장을 저장하며 nextScene을 생략한다."
+                            + " 대화 횟수 한도에 도달하면 클라이언트가 finish를 호출한다.")
     @ApiResponses({
         @io.swagger.v3.oas.annotations.responses.ApiResponse(
                 responseCode = "200",
-                description = "다음 장면 또는 종료 신호"),
+                description = "턴 저장 성공. 선택형은 다음 장면 또는 종료 신호 포함"),
         @io.swagger.v3.oas.annotations.responses.ApiResponse(
                 responseCode = "400",
                 description = "입력값 검증 실패 (G-001)"),
@@ -100,7 +108,7 @@ public class DialogueController {
                 description = "세션이 없거나 본인 환자 프로필 소유가 아님 (DL-001) — enumeration 방지"),
         @io.swagger.v3.oas.annotations.responses.ApiResponse(
                 responseCode = "409",
-                description = "이미 종료된 세션 (DL-003) 또는 동일 step 중복 (DL-004)")
+                description = "이미 종료된 세션 (DL-003), 동일 step 중복 (DL-004) 또는 턴 한도 도달 (DL-005)")
     })
     @PostMapping("/{sessionId}/turns")
     public ResponseEntity<ApiResponse<SubmitTurnResponse>> submitTurn(

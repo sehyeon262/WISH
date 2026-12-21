@@ -62,12 +62,6 @@ public class DialogueService {
     /** {@link DialogueTurn} 의 (session_id, step_index) UNIQUE 제약 이름. 마이그레이션과 일치. */
     private static final String UK_DIALOGUE_TURN_SESSION_STEP = "uk_dialogue_turn_session_step";
 
-    /**
-     * 자유 발화(STT) turn 의 표식 — 등대지기 자유 대화에서 catalog 정의가 없는 발화를 의미 (S14P31E103-787 FE 컨트랙트 약속). FE 의
-     * {@code FREE_INPUT_CHOICE_INTENT_ID} 와 정확히 같은 문자열이어야 한다.
-     */
-    private static final String FREE_INPUT_CHOICE_INTENT_ID = "FREE_INPUT";
-
     private final DialogueSessionRepository sessionRepository;
     private final DialogueTurnRepository turnRepository;
     private final PatientProfileService patientProfileService;
@@ -114,6 +108,9 @@ public class DialogueService {
             Long currentUserId, Long sessionId, SubmitTurnRequest request) {
         DialogueSession session = findOwnedSessionOrThrow(currentUserId, sessionId);
         requireInProgress(session);
+        if (session.isAtMaxSteps()) {
+            throw new BusinessException(DialogueErrorCode.SESSION_TURN_LIMIT_REACHED);
+        }
 
         SelectedChoiceRequest choice = request.selectedChoice();
         int stepIndex = session.getStepCount();
@@ -131,7 +128,12 @@ public class DialogueService {
             SubmitTurnRequest request,
             SelectedChoiceRequest choice,
             int stepIndex) {
-        boolean isFreeInput = FREE_INPUT_CHOICE_INTENT_ID.equals(choice.choiceIntentId());
+        boolean isFreeInput = choice.freeInput();
+        // 자유 발화에서만 게임이 보고한 답장 출처를 보존한다. 선택형과 구버전 요청은 기존값을 유지한다.
+        DialogueTurnGeneratedBy generatedBy =
+                isFreeInput && DialogueTurnGeneratedBy.CLAUDE.name().equals(request.generatedBy())
+                        ? DialogueTurnGeneratedBy.CLAUDE
+                        : DialogueTurnGeneratedBy.FALLBACK;
 
         short intensity;
         List<String> concernFlags;
@@ -165,7 +167,7 @@ public class DialogueService {
                 intensity,
                 concernFlags,
                 protectiveFactors,
-                DialogueTurnGeneratedBy.FALLBACK,
+                generatedBy,
                 /* valence */ null,
                 /* tone */ null,
                 /* topicKeywords */ List.of(),
