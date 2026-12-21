@@ -33,7 +33,7 @@ def provider(monkeypatch):
     monkeypatch.setattr(
         chat_service.dialogue_vector_store,
         "search",
-        lambda **kwargs: [{"user_input": MEMORY, "npc_name": "YEONGCHEOL"}],
+        lambda **kwargs: [{"user_input": MEMORY, "npc_name": "YEONGCHEOL", "score": 0.9}],
     )
     # 비동기 외부 POST만 대체한다. FastAPI 요청, 응답 검증과 lifespan은 그대로 실행한다.
     post = AsyncMock(return_value=httpx.Response(
@@ -125,7 +125,7 @@ def test_exception_details_never_enter_logs(client, provider, monkeypatch, caplo
 
 def test_incomplete_memory_does_not_drop_current_message(client, provider, monkeypatch):
     monkeypatch.setattr(chat_service.dialogue_vector_store, "search",
-                        lambda **kwargs: [{"user_input": MEMORY}, None])
+                        lambda **kwargs: [{"user_input": MEMORY, "score": 0.9}, None])
     assert client.post(ENDPOINT, json=CHAT).json()["is_fallback"] is False
     assert provider.await_args.kwargs["json"]["system"] == chat_service.SYSTEM_PROMPT
 

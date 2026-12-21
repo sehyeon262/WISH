@@ -134,7 +134,7 @@ def test_chat_yields_to_event_loop_and_limits_searches(monkeypatch, mock_claude)
         calls.append(threading.get_ident())
         started.set()
         assert release.wait(10)
-        return [{"user_input": "산책", "npc_name": "YEONGCHEOL"}]
+        return [{"user_input": "산책", "npc_name": "YEONGCHEOL", "score": 0.9}]
 
     monkeypatch.setattr(chat_service, "_search_memories", slow_search)
 

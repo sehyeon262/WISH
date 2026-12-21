@@ -86,7 +86,7 @@ class Provider:
 def memory(**kwargs):
     if kwargs["query"] == "search_error":
         raise OSError("fake error")
-    return [{"npc_name": "NPC", "user_input": MEMORY}]
+    return [{"npc_name": "NPC", "user_input": MEMORY, "score": 0.9}]
 
 
 def distribution(ms):

@@ -9,13 +9,18 @@ from anyio import CapacityLimiter, fail_after, to_thread
 from httpx import Limits
 
 from app.schemas.dialogue_chat import ConversationTurn
-from app.services.dialogue.vector_store import dialogue_vector_store
+from app.services.dialogue.vector_store import TOP_K, dialogue_vector_store
 
 logger = logging.getLogger(__name__)
 
 # 단일 CPU 워커에서 채팅 검색은 기존처럼 한 번에 하나만 수행한다.
 # 대기하는 채팅이 일반 API의 작업 스레드를 점유하지 않도록 별도 한도를 둔다.
 _memory_search_limit = CapacityLimiter(1)
+
+# ko-sroberta-multitask와 현재 문서 서식에 맞춘 값. 모델 교체 시 rag_calibration.py로 재검토한다.
+MEMORY_MIN_SCORE = 0.30
+# 과거 기억에만 적용한다. 한글 500자(1,500B) 한 건과 제목·줄바꿈·NPC 이름 여유분.
+MEMORY_MAX_BYTES = 1600
 
 GMS_BASE_URL = os.getenv("GMS_ANTHROPIC_BASE_URL", "https://gms.ssafy.io/gmsapi/api.anthropic.com/v1")
 GMS_API_KEY = os.getenv("GMS_KEY", "")
@@ -72,18 +77,34 @@ def create_chat_client() -> httpx.AsyncClient:
 
 
 def _build_system_prompt(memories: List[dict]) -> str:
-    memory_lines = "\n".join(
-        f"- {m['user_input']} (with {m['npc_name']})"
-        for m in memories
-        if isinstance(m, dict)
-        and isinstance(m.get("user_input"), str)
-        and m["user_input"].strip()
-        and isinstance(m.get("npc_name"), str)
-        and m["npc_name"].strip()
-    )
-    if not memory_lines:
-        return SYSTEM_PROMPT
-    return f"{SYSTEM_PROMPT}\n\n이 아이의 과거 대화 기억:\n{memory_lines}"
+    heading = "\n\n이 아이의 과거 대화 기억:"
+    remaining = MEMORY_MAX_BYTES - len(heading.encode("utf-8"))
+    lines = []
+    seen = set()
+    for memory in memories:
+        if not isinstance(memory, dict):
+            continue
+        score = memory.get("score")
+        # 정규화된 float32 벡터의 내적은 반올림으로 1을 조금 넘을 수 있다.
+        if type(score) not in (float, int) or not MEMORY_MIN_SCORE <= score <= 1.000001:
+            continue
+        text, npc = memory.get("user_input"), memory.get("npc_name")
+        if not isinstance(text, str) or not isinstance(npc, str):
+            continue
+        text, npc = " ".join(text.split()), " ".join(npc.split())
+        if not text or not npc or text in seen:
+            continue
+        line = f"\n- {text} (with {npc})"
+        size = len(line.encode("utf-8"))
+        if size > remaining:
+            # 뒷부분을 잘라 발화의 의미를 바꾸지 않고 다음 후보를 확인한다.
+            continue
+        lines.append(line)
+        seen.add(text)
+        remaining -= size
+        if len(lines) == TOP_K:
+            break
+    return SYSTEM_PROMPT + heading + "".join(lines) if lines else SYSTEM_PROMPT
 
 
 def _build_messages(
@@ -100,7 +121,7 @@ def _search_memories(patient_profile_id: int, user_message: str) -> List[dict]:
         return dialogue_vector_store.search(
             patient_profile_id=patient_profile_id,
             query=user_message,
-            top_k=3,
+            top_k=TOP_K,
         )
     except Exception as e:
         logger.warning("[ChatService] RAG 검색 실패, 기억 없이 진행 (%s)", type(e).__name__)
