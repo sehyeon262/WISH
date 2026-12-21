@@ -2,7 +2,7 @@ import logging
 from contextlib import asynccontextmanager
 from time import perf_counter
 
-from fastapi import APIRouter, FastAPI, File, UploadFile
+from fastapi import APIRouter, FastAPI, File, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 
 from app.core.config import settings
@@ -19,7 +19,7 @@ from app.schemas.dialogue_chat import ChatRequest, ChatResponse
 from app.schemas.dialogue_stt import TranscribeResponse
 from app.services.dialogue.vector_store import dialogue_vector_store
 from app.services.dialogue.embedder import embed_text
-from app.services.dialogue.chat_service import generate_response
+from app.services.dialogue.chat_service import create_chat_client, generate_response
 from app.services.dialogue.emotion_service import summarize_dialogue_emotion
 from app.services.dialogue.stt_service import transcribe_audio
 
@@ -37,7 +37,8 @@ async def dialogue_lifespan(_app: FastAPI):
             logger.exception("[Embedder] 사전 준비 실패, 다음 임베딩 요청에서 재시도")
         else:
             logger.info("[Embedder] 사전 준비 완료 (%.2fs)", perf_counter() - started)
-    yield
+    async with create_chat_client() as client:
+        yield {"dialogue_chat_client": client}
 
 
 router = APIRouter(prefix="/dialogue", tags=["Dialogue RAG"], lifespan=dialogue_lifespan)
@@ -92,11 +93,12 @@ def search_memory(request: SearchMemoryRequest) -> SearchMemoryResponse:
 
 
 @router.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest) -> ChatResponse:
+async def chat(request: ChatRequest, http_request: Request) -> ChatResponse:
     npc_message, is_fallback = await generate_response(
         patient_profile_id=request.patient_profile_id,
         user_message=request.user_message,
         conversation_history=request.conversation_history,
+        client=getattr(http_request.state, "dialogue_chat_client", None),
     )
     return ChatResponse(npc_message=npc_message, is_fallback=is_fallback)
 
