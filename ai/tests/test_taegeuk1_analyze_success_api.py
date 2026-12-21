@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from app.main import create_app
@@ -161,3 +162,43 @@ def test_taegeuk1_analyze_keeps_reference_sequence_passable() -> None:
     assert data["target_movement_name"] == resources.class_names[target_index]
     assert data["score"] >= data["pass_threshold"]
     assert data["passed"] is True
+
+
+@pytest.mark.parametrize("index", range(1, 9))
+def test_body_motion_required_for_default_dynamic_targets(index: int) -> None:
+    resources = load_taegeuk1_resources()
+    name = resources.class_names[index]
+    frozen = _static_camera_sequence_from_target(resources, index)
+    response = client.post(ANALYZE_URL, json={"movement_name": name, "sequence": frozen.tolist()})
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["score"] <= 40.0
+    assert data["scoring_method"] == "sequence_motion_limited"
+    assert data["passed"] is False
+
+
+@pytest.mark.parametrize("index", range(9))
+def test_body_motion_keeps_full_reference_scores(index: int) -> None:
+    resources = load_taegeuk1_resources()
+    response = client.post(ANALYZE_URL, json={
+        "movement_name": resources.class_names[index],
+        "sequence": resources.prototypes[index].tolist(),
+    })
+
+    assert response.status_code == 200
+    assert response.json()["score"] == 100.0
+    assert response.json()["passed"] is True
+
+
+def test_body_motion_exempts_ready_and_respects_custom_threshold() -> None:
+    resources = load_taegeuk1_resources()
+    for index, threshold, expected in ((0, 80, 100), (4, 40, 40)):
+        response = client.post(ANALYZE_URL, json={
+            "movement_name": resources.class_names[index],
+            "sequence": _static_camera_sequence_from_target(resources, index).tolist(),
+            "pass_threshold": threshold,
+        })
+        assert response.status_code == 200
+        assert response.json()["score"] == expected
+        assert response.json()["passed"] is True

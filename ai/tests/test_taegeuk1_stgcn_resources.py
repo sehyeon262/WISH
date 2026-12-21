@@ -508,3 +508,88 @@ def test_target_rule_candidates_sample_late_frames() -> None:
     candidates = _target_rule_candidate_frames(sequence, resources.keypoint_names)
 
     assert 1 < len(candidates) <= stgcn_taegeuk1.RULE_SCORE_CANDIDATE_FRAME_COUNT + 1
+
+
+@pytest.mark.parametrize(("make", "name", "axis"), [
+    (_walking_low_block_sequence, "앞서고 아래막기", 1),
+    (_walking_inner_block_sequence, "앞서고 안막기", 0),
+])
+@pytest.mark.parametrize("view", ["pan", "zoom", "roll", "noise"])
+def test_body_motion_separates_camera_changes_from_arm_motion(make, name, axis, view) -> None:
+    resources = load_taegeuk1_resources()
+    for mode in ("still", "gradual", "moving"):
+        pose = make(resources, animated=mode != "still")
+        t = np.linspace(0, 1, 60)[:, None]
+        if mode == "gradual":
+            pose = pose[:, :1] + t * (pose[:, -1:] - pose[:, :1])
+
+        x, y = pose[:2] * 0.2
+        angle = np.deg2rad((t - 0.5) * 10) if view == "roll" else 0
+        scale = 0.8 + 0.4 * t if view == "zoom" else 1
+        pose[0] = 0.5 + scale * (x * np.cos(angle) - y * np.sin(angle))
+        pose[1] = 0.5 + scale * (x * np.sin(angle) + y * np.cos(angle))
+        if view in ("pan", "noise"):
+            pose[axis] += 0.04 * (t - 0.5)
+        if view == "noise":
+            pose[:2] += np.random.default_rng(42).uniform(-0.004, 0.004, size=pose[:2].shape)
+
+        result = analyze_taegeuk1_sequence(pose.transpose(1, 2, 0), name, input_normalized=False)
+        if mode == "still":
+            assert result.score <= 40
+            assert not result.passed
+        else:
+            assert result.passed
+
+
+@pytest.mark.parametrize("problem", ["hidden_anchor", "collapsed_torso", "unreliable_arm", "single_joint"])
+def test_body_motion_needs_reliable_tracking(problem: str) -> None:
+    resources = load_taegeuk1_resources()
+    pose = _walking_low_block_sequence(resources, animated=True)
+    if problem == "hidden_anchor":
+        pose[2, :, _keypoint_index(resources, LEFT_HIP)] = 0
+    elif problem == "collapsed_torso":
+        for shoulder in (LEFT_SHOULDER, RIGHT_SHOULDER):
+            pose[1, :, _keypoint_index(resources, shoulder)] = 0
+    elif problem == "unreliable_arm":
+        for joint in (LEFT_WRIST, LEFT_ELBOW):
+            pose[2, :, _keypoint_index(resources, joint)] = 0.1
+    else:
+        pose[2, :, _keypoint_index(resources, LEFT_ELBOW)] = 0
+
+    before = pose.copy()
+    result = analyze_taegeuk1_sequence(pose, "앞서고 아래막기", input_normalized=False)
+
+    np.testing.assert_array_equal(pose, before)
+    assert result.score <= (65 if problem == "single_joint" else 40)
+    assert not result.passed
+
+
+@pytest.mark.parametrize("anchor", [LEFT_HIP, RIGHT_HIP, LEFT_SHOULDER, RIGHT_SHOULDER])
+def test_body_motion_ignores_one_drifting_anchor(anchor: str) -> None:
+    resources = load_taegeuk1_resources()
+    pose = _walking_low_block_sequence(resources, animated=False)
+    pose[:2] = 0.5 + 0.2 * pose[:2]
+    shift = np.linspace(-0.02, 0.02, 60)
+    pose[:2] += shift[:, None]
+    pose[0, :, _keypoint_index(resources, anchor)] += shift
+    result = analyze_taegeuk1_sequence(pose, "앞서고 아래막기", input_normalized=False)
+    assert result.score <= 40
+
+
+@pytest.mark.parametrize("frames", [30, 60])
+def test_body_motion_checks_observations_before_resampling(frames: int) -> None:
+    resources = load_taegeuk1_resources()
+    full = _walking_low_block_sequence(resources, animated=True)
+    jump = np.repeat(full[:, [0, -1]], frames // 2, axis=1)
+    still = np.repeat(full[:, -1:], frames, axis=1)
+    still[:2] += np.linspace(-0.1, 0.1, frames)[:, None]
+    still[:2] += np.random.default_rng(9).uniform(-0.04, 0.04, size=still[:2].shape)
+    for pose in (jump, still):
+        result = analyze_taegeuk1_sequence(
+            pose[:2].transpose(1, 2, 0), "앞서고 아래막기", input_normalized=False,
+        )
+        assert not result.passed
+    result = analyze_taegeuk1_sequence(
+        full[:2, ::60 // frames].transpose(1, 2, 0), "앞서고 아래막기", input_normalized=False,
+    )
+    assert result.passed
