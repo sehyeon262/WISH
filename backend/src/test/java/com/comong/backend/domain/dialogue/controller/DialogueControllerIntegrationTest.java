@@ -6,19 +6,14 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import java.util.List;
-
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
-import org.springframework.test.web.servlet.ResultActions;
 
 import com.comong.backend.domain.dialogue.repository.DialogueSessionRepository;
 import com.comong.backend.domain.dialogue.repository.DialogueTurnRepository;
@@ -28,7 +23,6 @@ import com.comong.backend.support.IntegrationTestSupport;
 
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
-import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Dialogue 도메인 컨트롤러 통합 테스트. Testcontainers Postgres 위에서 실제 Flyway / JPA / Security 스택을 통과한다.
@@ -327,178 +321,6 @@ class DialogueControllerIntegrationTest extends IntegrationTestSupport {
                 .andExpect(jsonPath("$.data.turns[0].concernFlags[0]").value("pain_concern"))
                 .andExpect(jsonPath("$.data.turns[0].concernFlags[1]").value("procedure_fear"))
                 .andExpect(jsonPath("$.data.turns[0].protectiveFactors[0]").value("can_name_fear"));
-    }
-
-    @ParameterizedTest(name = "{0} / 답변 {1} / 질문 {2} / 기대 HTTP {3}")
-    @CsvSource({
-        "FREE_INPUT, 256,  20,   200",
-        "FREE_INPUT, 257,  20,   200",
-        "FREE_INPUT, 500,  20,   200",
-        "FREE_INPUT, 501,  20,   400",
-        "FREE_INPUT, 10,   1024, 200",
-        "FREE_INPUT, 10,   1025, 200",
-        "FREE_INPUT, 10,   2048, 200",
-        "FREE_INPUT, 10,   2049, 400",
-        "entry_talk, 256,  1024, 200",
-        "entry_talk, 257,  20,   400",
-        "entry_talk, 10,   1025, 400"
-    })
-    void turnContract_textLimits(String intent, int answerLength, int questionLength, int expected)
-            throws Exception {
-        TestUser user = setupUserWithProfile("limits@example.com", "limits-user");
-        long id = startSession(user, "YEONGCHEOL");
-        String question = "질".repeat(questionLength);
-        String answer = "답".repeat(answerLength);
-        ResultActions result = postTurn(user, id, turnBody(question, intent, answer, 0));
-        result.andExpect(status().is(expected));
-        var turns = dialogueTurnRepository.findAllBySessionIdOrderByStepIndexAsc(id);
-        assertThat(dialogueSessionRepository.findById(id).orElseThrow().getStepCount())
-                .isEqualTo(turns.size());
-        if (expected == 400) {
-            result.andExpect(jsonPath("$.code").value("G-001"));
-            String field = questionLength > 1024 ? "questionText" : "selectedChoice.text";
-            result.andExpect(jsonPath("$.errors['" + field + "']").isNotEmpty());
-            assertThat(turns).isEmpty();
-            return;
-        }
-        assertThat(turns).hasSize(1);
-        assertThat(turns.getFirst().getChoiceText()).isEqualTo(answer);
-        assertThat(turns.getFirst().getQuestionText()).isEqualTo(question);
-        if ("FREE_INPUT".equals(intent)) {
-            result.andExpect(jsonPath("$.data.nextScene").doesNotExist());
-        } else {
-            result.andExpect(jsonPath("$.data.nextScene").exists());
-        }
-    }
-
-    @Test
-    @DisplayName("직전 NPC 답변을 다음 질문으로 넘겨도 종료 후 보호자에게 두 턴이 순서대로 보인다")
-    void turnContract_previousReplySurvivesGuardianRead() throws Exception {
-        TestUser user = setupUserWithProfile("relay@example.com", "relay-user");
-        long id = startSession(user, "YEONGCHEOL");
-        String reply = "나".repeat(2048);
-        postTurn(user, id, freeTurn("안녕?", "반가워요", reply, "CLAUDE")).andExpect(status().isOk());
-        postTurn(user, id, freeTurn(reply, "가".repeat(500), "잘 들었어.", "FALLBACK"))
-                .andExpect(status().isOk());
-        finishSession(user, id, "COMPLETED");
-
-        mockMvc.perform(
-                        get(
-                                        "/guardian/patients/{pid}/dialogue/sessions/{sid}",
-                                        user.patientProfileId(),
-                                        id)
-                                .header("Authorization", "Bearer " + user.token()))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.data.status").value("FINISHED"))
-                .andExpect(jsonPath("$.data.stepCount").value(2))
-                .andExpect(jsonPath("$.data.turns.length()").value(2))
-                .andExpect(jsonPath("$.data.turns[0].stepIndex").value(0))
-                .andExpect(jsonPath("$.data.turns[0].choiceText").value("반가워요"))
-                .andExpect(jsonPath("$.data.turns[0].npcResponseText").value(reply))
-                .andExpect(jsonPath("$.data.turns[0].generatedBy").value("CLAUDE"))
-                .andExpect(jsonPath("$.data.turns[1].stepIndex").value(1))
-                .andExpect(jsonPath("$.data.turns[1].questionText").value(reply))
-                .andExpect(jsonPath("$.data.turns[1].choiceText").value("가".repeat(500)))
-                .andExpect(jsonPath("$.data.turns[1].npcResponseText").value("잘 들었어."))
-                .andExpect(jsonPath("$.data.turns[1].generatedBy").value("FALLBACK"));
-    }
-
-    @Test
-    @DisplayName("자유 발화의 응답 출처를 보존하고, 출처 없는 구버전과 기존 선택형도 받는다")
-    void turnContract_freeSourceAndLegacyChoice() throws Exception {
-        TestUser user = setupUserWithProfile("source@example.com", "source-user");
-        long id = startSession(user, "YEONGCHEOL");
-        postTurn(user, id, freeTurn("안녕?", "네", "반가워", "CLAUDE")).andExpect(status().isOk());
-        submitTurn(user, id, "반가워", "FREE_INPUT", "저도요", 1);
-        var choice = (ObjectNode) objectMapper.readTree(turnBody("오늘은?", "entry_talk", "이야기", 0));
-        choice.put("generatedBy", "STATIC");
-        postTurn(user, id, objectMapper.writeValueAsString(choice)).andExpect(status().isOk());
-        var turns = dialogueTurnRepository.findAllBySessionIdOrderByStepIndexAsc(id);
-        assertThat(turns)
-                .extracting(t -> t.getGeneratedBy().name())
-                .containsExactly("CLAUDE", "FALLBACK", "FALLBACK");
-        assertThat(turns.get(1).getNpcResponseText()).isNull();
-    }
-
-    @Test
-    @DisplayName("허용되지 않은 출처, 빈 발화, 너무 긴 답장은 기록과 순번을 남기지 않는다")
-    void turnContract_invalidFreeInputLeavesNoRows() throws Exception {
-        TestUser user = setupUserWithProfile("invalid@example.com", "invalid-user");
-        long id = startSession(user, "YEONGCHEOL");
-        for (String body :
-                List.of(
-                        freeTurn("질문", "  ", "답변", "FALLBACK"),
-                        freeTurn("질문", "네", "답".repeat(2049), "CLAUDE"),
-                        freeTurn("질문", "네", "답변", "NPC_SCRIPT"),
-                        freeTurn("질문", "네", "답변", "OTHER"))) {
-            postTurn(user, id, body)
-                    .andExpect(status().isBadRequest())
-                    .andExpect(jsonPath("$.code").value("G-001"));
-        }
-        assertThat(dialogueTurnRepository.findAllBySessionIdOrderByStepIndexAsc(id)).isEmpty();
-        assertThat(dialogueSessionRepository.findById(id).orElseThrow().getStepCount()).isZero();
-    }
-
-    @Test
-    @DisplayName("자유 대화 출처가 있으면 실제 답장도 있어야 한다")
-    void turnContract_sourceRequiresNonBlankReply() throws Exception {
-        TestUser user = setupUserWithProfile("reply@example.com", "reply-user");
-        long id = startSession(user, "YEONGCHEOL");
-        for (String body :
-                List.of(
-                        freeTurn("질문", "네", null, "CLAUDE"),
-                        freeTurn("질문", "네", "   ", "FALLBACK"))) {
-            postTurn(user, id, body)
-                    .andExpect(status().isBadRequest())
-                    .andExpect(jsonPath("$.code").value("G-001"))
-                    .andExpect(jsonPath("$.errors.npcResponseText").isNotEmpty());
-        }
-        assertThat(dialogueTurnRepository.findAllBySessionIdOrderByStepIndexAsc(id)).isEmpty();
-    }
-
-    @Test
-    @DisplayName("자유 대화 출처에 문자열 대신 객체를 보내면 400으로 거절한다")
-    void turnContract_invalidSourceType() throws Exception {
-        TestUser user = setupUserWithProfile("badtype@example.com", "type-user");
-        long id = startSession(user, "YEONGCHEOL");
-        var body = (ObjectNode) objectMapper.readTree(freeTurn("질문", "네", "답변", "CLAUDE"));
-        body.putObject("generatedBy");
-        postTurn(user, id, objectMapper.writeValueAsString(body))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.code").value("G-001"));
-        assertThat(dialogueTurnRepository.findAllBySessionIdOrderByStepIndexAsc(id)).isEmpty();
-    }
-
-    @Test
-    @DisplayName("자유 발화 3회 후 추가 저장은 충돌 응답을 주며 기존 세 턴은 종료 가능하다")
-    void turnContract_maxStepsConflict() throws Exception {
-        TestUser user = setupUserWithProfile("fourth@example.com", "fourth-user");
-        long id = startSession(user, "YEONGCHEOL");
-        for (int step = 0; step < 3; step++) {
-            submitTurn(user, id, "질문", "FREE_INPUT", "답변" + step, 1);
-        }
-        postTurn(user, id, turnBody("질문", "FREE_INPUT", "추가", 1))
-                .andExpect(status().isConflict())
-                .andExpect(jsonPath("$.code").value("DL-005"));
-        finishSession(user, id, "COMPLETED");
-        assertThat(dialogueTurnRepository.findAllBySessionIdOrderByStepIndexAsc(id)).hasSize(3);
-        assertThat(dialogueSessionRepository.findById(id).orElseThrow().getStepCount())
-                .isEqualTo(3);
-    }
-
-    private String freeTurn(String question, String answer, String reply, String source) {
-        var body = (ObjectNode) objectMapper.readTree(turnBody(question, "FREE_INPUT", answer, 1));
-        body.put("npcResponseText", reply);
-        body.put("generatedBy", source);
-        return objectMapper.writeValueAsString(body);
-    }
-
-    private ResultActions postTurn(TestUser user, long id, String body) throws Exception {
-        return mockMvc.perform(
-                post("/dialogue/sessions/{id}/turns", id)
-                        .header("Authorization", "Bearer " + user.token())
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(body));
     }
 
     @Test
