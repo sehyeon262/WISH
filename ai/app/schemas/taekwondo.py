@@ -212,10 +212,15 @@ class Taegeuk1AnalyzeResponse(BaseModel):
     session_id: str | None = None
     target_movement_index: int
     target_movement_name: str
-    score: float = Field(..., ge=0.0, le=100.0)
+    score: float = Field(
+        ..., ge=0.0, le=100.0,
+        description="Exercise score. For insufficient_tracking, 0 is a placeholder, not a grade.",
+    )
     pass_threshold: float = Field(..., ge=0.0, le=100.0)
-    passed: bool
-    scoring_method: str
+    passed: bool = Field(description="Always false for insufficient_tracking, even at a zero threshold.")
+    scoring_method: str = Field(
+        description="If insufficient_tracking, request another capture and do not display a grade.",
+    )
     worst_joint: str
     weakest_body_part: str
     feedback_summary: str
