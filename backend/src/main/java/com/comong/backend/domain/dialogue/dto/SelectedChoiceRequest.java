@@ -10,17 +10,15 @@ import jakarta.validation.constraints.Size;
 
 import io.swagger.v3.oas.annotations.media.Schema;
 
-/**
- * 아이가 누른 선택지 단건. {@code choiceIntentId} 외의 분석 메타데이터({@code intensity}, {@code concernFlags}, {@code
- * protectiveFactors})는 FE 의 choice 정의에 박혀 있는 값을 그대로 전달한다 (S14P31E103-555 결정 — BE 는 매핑 미보유, 향후 LLM
- * 보고서가 의미 해석).
- */
+/** 선택형은 서버 카탈로그의 신호를 사용하고, 등대지기 자유 발화는 게임이 분류한 신호를 받는다. */
 public record SelectedChoiceRequest(
         @Schema(description = "선택지 의도 식별자 (FE 카탈로그)", example = "mood_worried")
                 @NotBlank
                 @Size(max = 64)
                 String choiceIntentId,
-        @Schema(description = "아이 화면에 노출된 선택지 텍스트", example = "걱정돼요") @NotBlank @Size(max = 256)
+        @Schema(description = "선택지 문구 최대 256자, FREE_INPUT 발화 최대 500자", example = "걱정돼요")
+                @NotBlank
+                @Size(max = 500)
                 String text,
         @Schema(description = "감정 강도 0~3", example = "2") @Min(0) @Max(3) short intensity,
         @Schema(description = "선택에 부여된 concern 신호 목록", example = "[\"worry_present\"]")
@@ -30,4 +28,9 @@ public record SelectedChoiceRequest(
         @Schema(description = "선택에 부여된 보호 요인 목록", example = "[\"emotion_named\"]")
                 @NotNull
                 @Size(max = 20)
-                List<@NotBlank @Size(max = 64) String> protectiveFactors) {}
+                List<@NotBlank @Size(max = 64) String> protectiveFactors) {
+
+    public boolean freeInput() {
+        return "FREE_INPUT".equals(choiceIntentId);
+    }
+}
