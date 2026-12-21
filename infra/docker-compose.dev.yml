@@ -26,8 +26,11 @@ services:
       - .env.dev
     environment:
       APP_ENV: dev
+      DIALOGUE_EMBEDDING_WARMUP: ${DIALOGUE_EMBEDDING_WARMUP:-true}
+      HF_HUB_CACHE: /app/data/hf-hub
     volumes:
       - dialogue_vectors_dev:/app/data/vector_store
+      - dialogue_models_dev:/app/data/hf-hub
     networks:
       - e103-platform-network
 
@@ -125,6 +128,7 @@ services:
 
 volumes:
   dialogue_vectors_dev:
+  dialogue_models_dev:
   postgres_dev_data:
   redis_dev_data:
 

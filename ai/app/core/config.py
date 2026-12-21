@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     app_host: str = "0.0.0.0"
     app_port: int = 8001
     log_level: str = "INFO"
+    dialogue_embedding_warmup: bool = False
 
     # CORS 허용 출처 목록. 쉼표로 구분된 문자열로 환경변수 지정 가능.
     # 예) CORS_ORIGINS=http://localhost:5173,https://example.com
