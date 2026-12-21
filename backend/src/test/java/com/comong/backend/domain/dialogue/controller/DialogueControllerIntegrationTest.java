@@ -356,6 +356,8 @@ class DialogueControllerIntegrationTest extends IntegrationTestSupport {
                 .isEqualTo(turns.size());
         if (expected == 400) {
             result.andExpect(jsonPath("$.code").value("G-001"));
+            String field = questionLength > 1024 ? "questionText" : "selectedChoice.text";
+            result.andExpect(jsonPath("$.errors['" + field + "']").isNotEmpty());
             assertThat(turns).isEmpty();
             return;
         }
@@ -435,6 +437,36 @@ class DialogueControllerIntegrationTest extends IntegrationTestSupport {
         }
         assertThat(dialogueTurnRepository.findAllBySessionIdOrderByStepIndexAsc(id)).isEmpty();
         assertThat(dialogueSessionRepository.findById(id).orElseThrow().getStepCount()).isZero();
+    }
+
+    @Test
+    @DisplayName("자유 대화 출처가 있으면 실제 답장도 있어야 한다")
+    void turnContract_sourceRequiresNonBlankReply() throws Exception {
+        TestUser user = setupUserWithProfile("reply@example.com", "reply-user");
+        long id = startSession(user, "YEONGCHEOL");
+        for (String body :
+                List.of(
+                        freeTurn("질문", "네", null, "CLAUDE"),
+                        freeTurn("질문", "네", "   ", "FALLBACK"))) {
+            postTurn(user, id, body)
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.code").value("G-001"))
+                    .andExpect(jsonPath("$.errors.npcResponseText").isNotEmpty());
+        }
+        assertThat(dialogueTurnRepository.findAllBySessionIdOrderByStepIndexAsc(id)).isEmpty();
+    }
+
+    @Test
+    @DisplayName("자유 대화 출처에 문자열 대신 객체를 보내면 400으로 거절한다")
+    void turnContract_invalidSourceType() throws Exception {
+        TestUser user = setupUserWithProfile("badtype@example.com", "type-user");
+        long id = startSession(user, "YEONGCHEOL");
+        var body = (ObjectNode) objectMapper.readTree(freeTurn("질문", "네", "답변", "CLAUDE"));
+        body.putObject("generatedBy");
+        postTurn(user, id, objectMapper.writeValueAsString(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value("G-001"));
+        assertThat(dialogueTurnRepository.findAllBySessionIdOrderByStepIndexAsc(id)).isEmpty();
     }
 
     @Test
