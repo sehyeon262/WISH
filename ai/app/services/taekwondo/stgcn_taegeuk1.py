@@ -3,12 +3,12 @@ from __future__ import annotations
 import json
 import warnings
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from app.models.taegeuk1.cache import asset_cache
 from app.services.taekwondo.classification.basic_motion_classifier import BasicMotionClassifier
 from app.services.taekwondo.classification.stance_classifier import StanceClassifier
 from app.services.taekwondo.constants import (
@@ -236,7 +236,7 @@ else:
     STGCNClassifier = None
 
 
-@lru_cache(maxsize=1)
+@asset_cache(maxsize=1)
 def load_taegeuk1_resources() -> Taegeuk1Resources:
     if not PROTOTYPES_PATH.is_file():
         raise FileNotFoundError(f"Taegeuk 1 prototype file not found: {PROTOTYPES_PATH}")
@@ -245,10 +245,10 @@ def load_taegeuk1_resources() -> Taegeuk1Resources:
     if not BODY_PART_REPORT_PATH.is_file():
         raise FileNotFoundError(f"Taegeuk 1 body-part report not found: {BODY_PART_REPORT_PATH}")
 
-    prototype_data = np.load(PROTOTYPES_PATH, allow_pickle=True)
-    prototypes = prototype_data["prototypes"].astype(np.float32)
-    class_names = [str(name) for name in prototype_data["class_names"].tolist()]
-    keypoint_names = [str(name) for name in prototype_data["keypoint_names"].tolist()]
+    with np.load(PROTOTYPES_PATH, allow_pickle=True) as prototype_data:
+        prototypes = prototype_data["prototypes"].astype(np.float32)
+        class_names = [str(name) for name in prototype_data["class_names"].tolist()]
+        keypoint_names = [str(name) for name in prototype_data["keypoint_names"].tolist()]
 
     if tuple(prototypes.shape[1:]) != TARGET_SEQUENCE_SHAPE:
         raise ValueError(f"Unexpected prototype shape: {prototypes.shape}")
@@ -267,7 +267,7 @@ def load_taegeuk1_resources() -> Taegeuk1Resources:
     )
 
 
-@lru_cache(maxsize=1)
+@asset_cache(maxsize=1)
 def load_stgcn_model() -> Any | None:
     if torch is None or STGCNClassifier is None:
         return None
@@ -277,7 +277,7 @@ def load_stgcn_model() -> Any | None:
     resources = load_taegeuk1_resources()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = STGCNClassifier(num_classes=len(resources.class_names)).to(device)
-    checkpoint = torch.load(STGCN_CHECKPOINT_PATH, map_location=device)
+    checkpoint = torch.load(STGCN_CHECKPOINT_PATH, map_location=device, weights_only=True)
     state_dict = checkpoint.get("model_state_dict") or checkpoint.get("state_dict") or checkpoint
     model.load_state_dict(state_dict)
     model.eval()

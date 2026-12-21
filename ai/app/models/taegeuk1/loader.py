@@ -3,8 +3,8 @@
 학습된 9개 동작별 가중치(``checkpoints/{action_name}_autoencoder.pth``) 를
 메모리에 캐시하여, 매 채점 요청마다 디스크 I/O 없이 즉시 추론하도록 한다.
 
-서버 시작 시 :func:`load_all_models` 한 번 호출하여 cold start 를 제거한다
-(``app/main.py`` 의 startup 이벤트). 이후 :func:`get_model` 은 캐시 조회만 한다.
+기본 설정에서는 서버 시작 시 :func:`load_all_models` 로 가중치를 미리 읽는다.
+설정을 끄면 :func:`get_model` 이 처음 요청된 동작만 준비한다.
 
 사용 예
 --------
@@ -23,11 +23,11 @@
 from __future__ import annotations
 
 import logging
-from functools import lru_cache
 from pathlib import Path
 
 import torch
 
+from app.models.taegeuk1.cache import asset_cache
 from app.models.taegeuk1.lstm_autoencoder import LSTMAutoencoder
 
 logger = logging.getLogger(__name__)
@@ -67,7 +67,7 @@ def list_available_actions() -> list[str]:
 # maxsize 는 학습된 동작 9개 + 향후 확장 여유. 이론상 ``FileNotFoundError`` 가
 # raise 되는 호출은 lru_cache 가 캐시하지 않아 메모리 누수는 없으나, 명시적
 # 상한을 두어 의도를 분명히 한다.
-@lru_cache(maxsize=32)
+@asset_cache(maxsize=32)
 def get_model(action_name: str) -> LSTMAutoencoder:
     """학습된 가중치를 로드한 모델을 반환 (메모리 캐시).
 
@@ -107,7 +107,7 @@ def get_model(action_name: str) -> LSTMAutoencoder:
 def load_all_models() -> dict[str, LSTMAutoencoder]:
     """모든 동작의 모델을 미리 로드하여 메모리에 캐시.
 
-    FastAPI 서버 ``startup`` 이벤트에서 호출하여 첫 요청의 cold start 를 제거한다.
+    FastAPI 서버 시작 시 호출하면 첫 요청에서는 가중치 파일을 다시 읽지 않는다.
 
     Returns:
         ``{action_name: model}`` dict (참조용; 실제 캐시는 ``get_model`` lru_cache).
