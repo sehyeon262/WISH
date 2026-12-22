@@ -17,6 +17,7 @@ from app.services.gymnastics.constants import (
     DEFAULT_GYMNASTICS_BASELINE_TARGET_FRAMES,
 )
 from app.services.gymnastics.evaluators.base import BaseEvaluator, EvaluatorResult
+from app.services.gymnastics.evaluators.punch import with_wrist_tracking
 from app.services.gymnastics.features.diagonal_face_punch_features import (
     DiagonalFacePunchFeatureSet,
     extract_diagonal_face_punch_features,
@@ -91,6 +92,7 @@ class DiagonalFacePunchEvaluator(BaseEvaluator):
     ) -> EvaluatorResult:
         del baseline_left_step_extent, baseline_right_step_extent, baseline_ankle_span
 
+        frame = with_wrist_tracking(frame)
         effective_target = target_steps or self.config.target_steps
         normalized_step_count = min(max(step_count, 0), effective_target)
 
@@ -317,20 +319,27 @@ class DiagonalFacePunchEvaluator(BaseEvaluator):
                 frame_label=self._resolve_top_frame_label(features, frame.tracking, "idle"),
             )
 
-        next_left_armed = left_armed or features.left_wrist_forward <= self.config.release_threshold
-        next_right_armed = right_armed or features.right_wrist_forward <= self.config.release_threshold
+        next_left_armed = left_armed or features.left_wrist_height < self.config.release_threshold
+        next_right_armed = right_armed or features.right_wrist_height < self.config.release_threshold
 
         next_state = self._resolve_next_state(features=features, previous_state=previous_state, last_seen_side=last_seen_side, left_armed=left_armed, right_armed=right_armed)
         next_step_count = normalized_step_count
         next_counted_side = last_counted_side
 
+        # A held pose may keep its label for feedback without starting a new rep.
         punch_side = self._get_punch_side(next_state)
         if next_step_count < effective_target:
-            if punch_side == "left" and next_left_armed and last_counted_side != "left":
+            if (
+                punch_side == "left" and left_armed and last_counted_side != "left"
+                and self._is_left_punch(features)
+            ):
                 next_step_count += 1
                 next_counted_side = "left"
                 next_left_armed = False
-            elif punch_side == "right" and next_right_armed and last_counted_side != "right":
+            elif (
+                punch_side == "right" and right_armed and last_counted_side != "right"
+                and self._is_right_punch(features)
+            ):
                 next_step_count += 1
                 next_counted_side = "right"
                 next_right_armed = False
@@ -406,13 +415,13 @@ class DiagonalFacePunchEvaluator(BaseEvaluator):
 
     def _should_hold_left_punch(self, features: DiagonalFacePunchFeatureSet) -> bool:
         return (
-            features.left_wrist_height >= self.config.height_threshold * 0.5
+            features.left_wrist_height >= self.config.release_threshold
             and features.left_wrist_height > features.right_wrist_height
         )
 
     def _should_hold_right_punch(self, features: DiagonalFacePunchFeatureSet) -> bool:
         return (
-            features.right_wrist_height >= self.config.height_threshold * 0.5
+            features.right_wrist_height >= self.config.release_threshold
             and features.right_wrist_height > features.left_wrist_height
         )
 

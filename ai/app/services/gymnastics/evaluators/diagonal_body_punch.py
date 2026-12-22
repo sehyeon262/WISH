@@ -16,6 +16,7 @@ from app.services.gymnastics.constants import (
     DEFAULT_GYMNASTICS_BASELINE_TARGET_FRAMES,
 )
 from app.services.gymnastics.evaluators.base import BaseEvaluator, EvaluatorResult
+from app.services.gymnastics.evaluators.punch import with_wrist_tracking
 from app.services.gymnastics.features.diagonal_body_punch_features import (
     DiagonalBodyPunchFeatureSet,
     extract_diagonal_body_punch_features,
@@ -87,6 +88,7 @@ class DiagonalBodyPunchEvaluator(BaseEvaluator):
     ) -> EvaluatorResult:
         del baseline_left_step_extent, baseline_right_step_extent, baseline_ankle_span
 
+        frame = with_wrist_tracking(frame)
         effective_target = target_steps or self.config.target_steps
         normalized_step_count = min(max(step_count, 0), effective_target)
 
@@ -329,13 +331,20 @@ class DiagonalBodyPunchEvaluator(BaseEvaluator):
         next_step_count = normalized_step_count
         next_counted_side = last_counted_side
 
+        # A held pose may keep its label for feedback without starting a new rep.
         punch_side = self._get_punch_side(next_state)
         if next_step_count < effective_target:
-            if punch_side == "left" and next_left_armed and last_counted_side != "left":
+            if (
+                punch_side == "left" and left_armed and last_counted_side != "left"
+                and self._is_left_punch(features)
+            ):
                 next_step_count += 1
                 next_counted_side = "left"
                 next_left_armed = False
-            elif punch_side == "right" and next_right_armed and last_counted_side != "right":
+            elif (
+                punch_side == "right" and right_armed and last_counted_side != "right"
+                and self._is_right_punch(features)
+            ):
                 next_step_count += 1
                 next_counted_side = "right"
                 next_right_armed = False
