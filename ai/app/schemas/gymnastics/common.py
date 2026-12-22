@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class PoseLandmarkRequest(BaseModel):
@@ -22,6 +22,15 @@ class PoseFrameRequest(BaseModel):
         default=True,
         description="Whether the source frame is mirrored like a front camera preview",
     )
+
+    @field_validator("landmarks")
+    @classmethod
+    def unique_landmark_names(cls, points: list[PoseLandmarkRequest]) -> list[PoseLandmarkRequest]:
+        # Normalization indexes by name. Reject ambiguous frames before one
+        # reading can silently overwrite another based on request order.
+        if len({point.name for point in points}) != len(points):
+            raise ValueError("Landmark names must be unique within a frame")
+        return points
 
 
 class NormalizedLandmarkResponse(BaseModel):
