@@ -79,47 +79,25 @@ class PoseNormalizer:
         if not mirrored:
             return landmarks
 
+        # Map each detected point independently. Its partner may have been
+        # filtered out, but that must not change this point's anatomical side.
         mirrored_landmarks: dict[str, RawLandmark] = {}
         for name, landmark in landmarks.items():
-            mirrored_landmarks[name] = RawLandmark(
-                name=name,
+            if name.startswith("LEFT_"):
+                target = "RIGHT_" + name.removeprefix("LEFT_")
+            elif name.startswith("RIGHT_"):
+                target = "LEFT_" + name.removeprefix("RIGHT_")
+            else:
+                target = name
+
+            mirrored_landmarks[target] = RawLandmark(
+                name=target,
                 x=1.0 - landmark.x,
                 y=landmark.y,
                 z=landmark.z,
                 confidence=landmark.confidence,
             )
-
-        mirrored_landmarks = self._swap_side_pairs(mirrored_landmarks)
         return mirrored_landmarks
-
-    def _swap_side_pairs(self, landmarks: dict[str, RawLandmark]) -> dict[str, RawLandmark]:
-        swapped = dict(landmarks)
-
-        left_names = [name for name in landmarks if name.startswith("LEFT_")]
-        for left_name in left_names:
-            right_name = left_name.replace("LEFT_", "RIGHT_", 1)
-            if right_name not in landmarks:
-                continue
-
-            left_landmark = swapped[left_name]
-            right_landmark = swapped[right_name]
-
-            swapped[left_name] = RawLandmark(
-                name=left_name,
-                x=right_landmark.x,
-                y=right_landmark.y,
-                z=right_landmark.z,
-                confidence=right_landmark.confidence,
-            )
-            swapped[right_name] = RawLandmark(
-                name=right_name,
-                x=left_landmark.x,
-                y=left_landmark.y,
-                z=left_landmark.z,
-                confidence=left_landmark.confidence,
-            )
-
-        return swapped
 
     def _compute_hip_center(self, landmarks: dict[str, RawLandmark]) -> HipCenter:
         if not all(point in landmarks for point in REQUIRED_CENTER_POINTS):
